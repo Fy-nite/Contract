@@ -386,6 +386,19 @@ public class ContractRuntime : IHostedRuntime
         => _runtime.CallMethod<T>(qualifiedName, args);
 
     /// <summary>
+    /// Root a host-held VM object so the collector keeps it alive while a
+    /// component or binding outside the interpreter owns the handle. Pair every
+    /// call with <see cref="UnpinHandle"/> when the owner goes away.
+    /// </summary>
+    public void PinHandle(object? handle) => _runtime.PinObject(handle);
+
+    /// <summary>Drop a root added by <see cref="PinHandle"/>.</summary>
+    public void UnpinHandle(object? handle) => _runtime.UnpinObject(handle);
+
+    /// <summary>Number of host-rooted VM objects. Diagnostics and leak tests.</summary>
+    public int PinnedHandleCount => _runtime.PinnedObjectCount;
+
+    /// <summary>
     /// Invokes a delegate value (a lambda passed to a host binding) with the
     /// given args. Safe to call from host callbacks â€” the delegate runs on a
     /// fresh interpreter sharing the module state, so it never disturbs the
