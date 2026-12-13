@@ -504,6 +504,7 @@ scratch/lsptest/stderr-ccl.txt
 scratch/StructProbe/*.dll
 scratch/StructProbe/*.oil
 scratch/StructProbe/emit/
+scratch/RunOir/out/
 .sourcedive/sourcedive.db
 .sourcedive/sourcedive.db.writer.lock
 docs/ROADMAP.md

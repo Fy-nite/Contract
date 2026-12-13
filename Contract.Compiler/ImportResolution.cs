@@ -371,7 +371,7 @@ namespace Contract.Compiler
 
         /// <summary>
         /// Normalizes a path to an absolute form without throwing. Repairs
-        /// drive-relative paths like <c>\d:\git\foo.ct</c> (a leading separator
+        /// drive-relative paths like <c>foo.ct</c> (a leading separator
         /// before a drive letter) that some editors/clients produce.
         /// </summary>
         public static string NormalizeAbsolutePath(string path)
