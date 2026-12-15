@@ -47,9 +47,16 @@ public static class BindingFacadeGenerator
     private static string SafeName(string name)
     {
         if (string.IsNullOrEmpty(name)) return "arg";
-        if (Keywords.Contains(name)) return name + "_";
-        if (!char.IsLetter(name[0]) && name[0] != '_') return "_" + name;
-        return name;
+        // Replace every character the Contract lexer cannot tokenize in an
+        // identifier — compiler-generated members like a record's `_<Clone>$`
+        // clone method otherwise emit unparseable facade source.
+        var sb = new StringBuilder(name.Length);
+        foreach (char c in name)
+            sb.Append(char.IsLetterOrDigit(c) || c == '_' ? c : '_');
+        string result = sb.ToString();
+        if (!char.IsLetter(result[0]) && result[0] != '_') result = "_" + result;
+        if (Keywords.Contains(result)) result += "_";
+        return result;
     }
 
     /// <summary>
@@ -142,18 +149,28 @@ public static class BindingFacadeGenerator
 
                 foreach (var field in contract.Fields)
                 {
+                    // Members whose CLR name is not already a valid Contract
+                    // identifier (compiler-generated names like a record's
+                    // `<Clone>$`, or lexer keywords) are skipped: the analyzer
+                    // and the runtime resolver match facade members to CLR
+                    // members by exact name, so a sanitized alias would fail
+                    // validation and never dispatch anyway.
+                    string fieldName = SafeName(field.Name);
+                    if (!string.Equals(fieldName, field.Name, StringComparison.Ordinal)) continue;
                     string staticMod = field.IsStatic ? "static " : "";
-                    sb.AppendLine($"    {staticMod}{SafeName(field.Name)}: {field.Type};");
+                    sb.AppendLine($"    {staticMod}{fieldName}: {field.Type};");
                 }
 
                 foreach (var member in contract.Members)
                 {
                     if (member is not FunctionDeclaration fn) continue;
+                    string methodName = SafeName(fn.Name);
+                    if (!string.Equals(methodName, fn.Name, StringComparison.Ordinal)) continue;
                     string staticMod = fn.IsStatic ? "static " : "";
                     var parameters = string.Join(", ", fn.Parameters.Select(p => $"{SafeName(p.Name)}: {p.Type}"));
                     bool isVoid = fn.ReturnType is TypeDescriptor.Named { Name: "void" };
                     string ret = fn.ReturnType is { } rt && !rt.IsEmpty && !isVoid ? $" -> {rt}" : "";
-                    sb.AppendLine($"    {staticMod}fn {SafeName(fn.Name)}({parameters}){ret} {{ }}");
+                    sb.AppendLine($"    {staticMod}fn {methodName}({parameters}){ret} {{ }}");
                 }
 
                 sb.AppendLine("}");

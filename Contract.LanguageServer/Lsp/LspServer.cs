@@ -41,6 +41,21 @@ public class LspServer
     private Task? _backgroundIndexTask;
     private readonly SemaphoreSlim _indexLock = new(1, 1);
 
+    /// <summary>Serializes compiles: a debounced background compile and a
+    /// request-driven compile (completion/hover forcing freshness) must never
+    /// run the pipeline — or rebuild the shared symbol index — concurrently.</summary>
+    private readonly SemaphoreSlim _compileGate = new(1, 1);
+
+    /// <summary>Per-document debounce tokens for didChange compiles. Typing
+    /// produces a didChange per keystroke; compiling on each one queues a full
+    /// pipeline run per keystroke ahead of any completion request (measured:
+    /// seconds of latency with facade packages installed). Debouncing to a
+    /// quiet-window compile — while requests still force a fresh compile of
+    /// the latest text via <see cref="EnsureCompiledAsync"/> — collapses a
+    /// typing burst into a single compile.</summary>
+    private readonly Dictionary<string, CancellationTokenSource> _debounceCts = new();
+    private const int DebounceMs = 300;
+
     public LspServer()
     {
         _compiler = new CompilationService(_store);
@@ -408,14 +423,49 @@ public class LspServer
         await CompileAndPublishAsync(_store.Get(item.Uri));
     }
 
-    private async Task DidChange(JsonElement p, CancellationToken _)
+    private Task DidChange(JsonElement p, CancellationToken _)
     {
         var prms = p.Deserialize<DidChangeTextDocumentParams>(LspJson.Options);
-        if (prms == null || prms.ContentChanges.Count == 0) return;
+        if (prms == null || prms.ContentChanges.Count == 0) return Task.CompletedTask;
         var doc = _store.Get(prms.TextDocument.Uri);
-        if (doc == null) return;
+        if (doc == null) return Task.CompletedTask;
         _store.Change(prms.TextDocument.Uri, prms.ContentChanges[^1].Text, prms.TextDocument.Version ?? 0);
-        await CompileAndPublishAsync(doc);
+        // Do NOT compile inline: dispatch is sequential, so an inline compile
+        // per keystroke blocks every following request (completion included)
+        // behind a full pipeline run each. Schedule a debounced compile
+        // instead; requests force freshness through EnsureCompiledAsync.
+        ScheduleDebouncedCompile(doc);
+        return Task.CompletedTask;
+    }
+
+    /// <summary>Coalesces typing bursts into one compile after a short quiet
+    /// window. Each new change cancels the previous timer for that document,
+    /// so only the latest text is ever compiled by the background path.</summary>
+    private void ScheduleDebouncedCompile(Document doc)
+    {
+        CancellationTokenSource cts;
+        lock (_debounceCts)
+        {
+            if (_debounceCts.TryGetValue(doc.Uri, out var prior))
+                prior.Cancel();
+            cts = new CancellationTokenSource();
+            _debounceCts[doc.Uri] = cts;
+        }
+        var token = cts.Token;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(DebounceMs, token);
+                await CompileAndPublishAsync(doc);
+            }
+            catch (OperationCanceledException) { }
+            catch (ObjectDisposedException) { }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"Debounced compile failed for {doc.Uri}: {ex.Message}");
+            }
+        });
     }
 
     private async Task DidClose(JsonElement p, CancellationToken _)
@@ -433,7 +483,13 @@ public class LspServer
     private async Task CompileAndPublishAsync(Document? doc)
     {
         if (doc == null || _rpc == null) return;
+        await _compileGate.WaitAsync();
+        try { await CompileAndPublishLockedAsync(doc); }
+        finally { _compileGate.Release(); }
+    }
 
+    private async Task CompileAndPublishLockedAsync(Document? doc)
+    {
         // A package may have been installed/removed since the last compile.
         RefreshProjectPackages(doc);
 

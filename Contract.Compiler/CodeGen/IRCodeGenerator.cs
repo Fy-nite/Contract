@@ -338,13 +338,18 @@ public class IRCodeGenerator
             {
                 if (member is FunctionDeclaration func)
                 {
-                    // NativeBinding/ClrImport methods are declarations only:
-                    // their call sites dispatch to the host module / CLR type,
-                    // nothing is emitted here. DllImport methods ARE emitted as
-                    // empty stubs — the runtime needs their signatures in the
-                    // metadata to build the P/Invoke bridge (and LoadModule
-                    // strips their bodies to a single ret anyway).
-                    if (cls.NativeBindingName == null && cls.ClrImportType == null)
+                    // NativeBinding methods are declarations only: their call
+                    // sites dispatch to the host module, nothing is emitted
+                    // here. ClrImport and DllImport methods ARE emitted as
+                    // empty stubs — the signatures must survive into compiled
+                    // modules: CompiledReferenceLoader reconstructs
+                    // consumer-side declarations from module metadata (without
+                    // them, every facade call stops resolving once a facade
+                    // ships compiled instead of as source), and the runtime
+                    // needs DllImport signatures to build P/Invoke bridges.
+                    // ClrImport call sites still dispatch to the CLR type via
+                    // _clrImports, never to these bodies.
+                    if (cls.NativeBindingName == null)
                         GenerateFunction(classBuilder, func);
                 }
                 else if (member is StructDeclaration structDecl)

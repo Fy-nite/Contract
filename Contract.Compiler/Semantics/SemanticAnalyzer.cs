@@ -3468,7 +3468,16 @@ namespace Contract.Compiler.Semantics
                     // `this` → the current contract; a variable → its declared type.
                     if (id.Name == "this" && _currentContractName != null)
                         return new TypeDescriptor.Named(_currentContractName);
-                    return FindVariableType(id.Name);
+                    var varType = FindVariableType(id.Name);
+                    if (varType != null) return varType;
+                    // Type-rooted chain (`GameRoot.SelectedWorld.Add(...)`): the
+                    // identifier names a contract, not a variable, and the next
+                    // hop is a static field on it. Without this the chain type
+                    // is null and the whole call fails to resolve.
+                    string resolvedType = ResolveTypeName(id.Name);
+                    return FindContract(resolvedType) != null
+                        ? new TypeDescriptor.Named(resolvedType)
+                        : null;
                 case MemberExpression mem:
                 {
                     var ownerType = ResolveChainType(mem.Object);

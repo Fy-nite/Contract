@@ -210,6 +210,40 @@ public class ProgramLoader
     private string? _mainPath;
     private string? _projectRoot;  // Project root for scanning all source directories
 
+    // Parsed compiled modules (.orbt/.oil), keyed by normalized path and
+    // validated against (last-write-time, length). A ProgramLoader instance
+    // lives for one compilation, so without this cache every compile —
+    // including every keystroke-triggered incremental compile — re-reads and
+    // re-deserializes every imported module from disk. With an installed
+    // facade package that is dozens of modules and measured ~90% of compile
+    // time. ModuleNode instances are treated read-only downstream
+    // (synthesis only reads them; the analyzer works on the synthesized
+    // declarations), so sharing one parsed module across compilations is
+    // safe. Static because loaders are per-compile.
+    private static readonly Dictionary<string, (long Ticks, long Length, ObjektRT.Core.AST.ModuleNode Module)> _moduleCache = new();
+    private static readonly object _moduleCacheGate = new();
+
+    private static ObjektRT.Core.AST.ModuleNode ParseModuleCached(string normalizedPath)
+    {
+        var info = new FileInfo(normalizedPath);
+        long ticks = info.LastWriteTimeUtc.Ticks;
+        long length = info.Length;
+        lock (_moduleCacheGate)
+        {
+            if (_moduleCache.TryGetValue(normalizedPath, out var hit)
+                && hit.Ticks == ticks && hit.Length == length)
+                return hit.Module;
+        }
+        var module = Contract.Compiler.CompiledReferenceLoader.ParseModule(normalizedPath);
+        lock (_moduleCacheGate)
+        {
+            if (_moduleCache.Count > 512)
+                _moduleCache.Clear();
+            _moduleCache[normalizedPath] = (ticks, length, module);
+        }
+        return module;
+    }
+
     public ProgramLoader(DocumentStore store, DiagnosticBag diagnostics)
     {
         _store = store;
@@ -276,7 +310,7 @@ public class ProgramLoader
             }
             try
             {
-                var module = Contract.Compiler.CompiledReferenceLoader.ParseModule(normalized);
+                var module = ParseModuleCached(normalized);
                 var prog = new Program(1, 1);
                 prog.ExternalModules.Add(module);
                 _files[key] = new ParsedFile { Path = normalized, Source = "", Tokens = new List<Token>(), Program = prog };

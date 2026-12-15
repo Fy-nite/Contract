@@ -106,6 +106,42 @@ public static class CompiledReferenceLoader
                 // Also support fully qualified compile-time form via encoded named args not used here
             }
 
+            // Detect IL-level ClrImport (compiled facade) so consumer codegen
+            // dispatches calls/ctors/fields to the CLR type, exactly as it
+            // does for source facades and assembly-linked contracts. Both
+            // named-argument forms occur: OIL text conversion fills
+            // NamedArguments, ORBT binary conversion leaves "@Type=..."
+            // encoded in the positional argument list.
+            foreach (var attr in cls.Attributes)
+            {
+                if (!attr.Name.Equals("ClrImport", StringComparison.OrdinalIgnoreCase)) continue;
+                string? clrType = null;
+                if (attr.NamedArguments.TryGetValue("Type", out var namedType))
+                    clrType = namedType;
+                else
+                {
+                    foreach (var raw in attr.Arguments)
+                    {
+                        string arg = raw.Trim();
+                        if (arg.Length >= 2 && arg[0] == '"' && arg[^1] == '"') arg = arg[1..^1];
+                        if (arg.StartsWith("@Type=", StringComparison.OrdinalIgnoreCase))
+                        {
+                            clrType = arg["@Type=".Length..];
+                            break;
+                        }
+                        if (!arg.StartsWith("@", StringComparison.Ordinal) && clrType == null)
+                            clrType = arg;
+                    }
+                }
+                if (!string.IsNullOrEmpty(clrType))
+                {
+                    string trimmed = clrType.Trim();
+                    if (trimmed.Length >= 2 && trimmed[0] == '"' && trimmed[^1] == '"') trimmed = trimmed[1..^1];
+                    contract.ClrImportType = trimmed;
+                }
+                break;
+            }
+
             // Reconstruct generic type parameters. A non-generic class yields an
             // empty list; a generic one (List<T>, Result<V,E>, …) gets the
             // parameter names back so the analyzer can (a) treat its members'

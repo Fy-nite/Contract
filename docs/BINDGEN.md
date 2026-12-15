@@ -16,7 +16,7 @@ everything needed for Contract to see them.
 ## Usage
 
 ```text
-ccl bindgen <assembly.dll> [asm2.dll ...] [-o outDir] [--coi name.coi] [--bind dll...] [--emit-path <value>]
+ccl bindgen <assembly.dll> [asm2.dll ...] [-o outDir] [--coi name.coi] [--bind dll...] [--emit-path <value>] [--probe <dir>...]
 ```
 
 | Option | Description |
@@ -26,6 +26,22 @@ ccl bindgen <assembly.dll> [asm2.dll ...] [-o outDir] [--coi name.coi] [--bind d
 | `--coi <path>` | Additionally compile every facade file to a `.orbt` module and pack them with the assemblies into an installable `.coi` package. |
 | `--bind <dll>` | A `[ClassBinding]` host assembly whose binding names are reserved — types that would collide with a bound facade are skipped. Repeatable. Also ships in the `--coi` archive. |
 | `--emit-path <value>` | Override the `Path:` value emitted in each `<ClrImport>` attribute. An exact value applies to every contract; a value ending in `/` or `\` is treated as a **directory** and each owning assembly's file name is appended (e.g. `--emit-path ../bindings/` → `../bindings/V12.dll`, `../bindings/V12.Basic.dll`). Default: each assembly's file name, valid when the generated files sit next to the assemblies. |
+| `--probe <dir>` | Extra directory to search for dependency assemblies when loading the targets. Repeatable. Target and `--bind` directories are always probed, and the NuGet cache is searched via each target's `.deps.json` closure (see below), so packaged dependencies (Prowl.Origami, Serilog, …) resolve from a plain library build output with no staging. |
+
+### How target dependencies are found
+
+Loading a target assembly also loads everything its public signatures touch,
+and a library build output does not copy its NuGet dependencies flat beside
+it. Bindgen therefore probes, in order:
+
+1. `--probe` directories, then each target/`--bind` assembly's own directory;
+2. the closure declared by any `*.deps.json` found in those directories,
+   resolved into the NuGet cache (`NUGET_PACKAGES`, else
+   `~/.nuget/packages`) — this is what maps `Origami` → `Prowl.Origami/3.9.3`;
+3. a direct NuGet-cache scan by assembly name and requested version.
+
+With that, `ccl bindgen V12.dll --coi v12.coi --bind V12.Bindings.dll` works
+against a plain `dotnet build` output directory.
 
 ## What it emits
 
@@ -57,9 +73,14 @@ Contract GameRoot {
 
 - **File names mirror namespaces** — `V12.Core` → `V12.Core.ct`; contracts
   in the global namespace land in `<AssemblyName>.Global.ct`.
-- **Names are sanitized** — a CLR member or parameter whose name collides
-  with a lexer keyword (`host`, `type`, `match`, ...) is emitted with a
-  trailing underscore (`host_`), so the generated source always parses.
+- **Unemittable members are skipped** — a CLR member whose name is not
+  already a valid Contract identifier (compiler-generated names like a
+  record's `_<Clone>$`, or lexer keywords like `host`) is omitted from the
+  facade: the analyzer and the runtime resolver match facade members to CLR
+  members by exact name, so a sanitized alias (`host_`, `__Clone_`) would
+  fail validation and could never dispatch. Parameter names are still
+  sanitized (`host` → `host_`), which is safe because parameters are not
+  looked up by name on the CLR side.
 - **Bindings own their names** — `--bind` assemblies contribute their
   `[ClassBinding]` module names (and type names) as reserved: a real CLR type
   whose full name equals a bound facade name is skipped, exactly like
@@ -94,7 +115,12 @@ ccl install v12.coi
 
 `--coi` compiles every facade file to a `.orbt` module (as a library — no
 `Main` required) and packs the modules with the target assembly (plus every
-`--bind` assembly) into a `.coi`:
+`--bind` assembly) into a `.coi`. Facade methods are emitted into the
+modules as empty stubs carrying their signatures, and the `@ClrImport`
+class annotation travels with them, so a consumer importing the compiled
+module reconstructs the full contract (members included) and dispatches
+calls to the CLR type — compiled facades behave like the source facades,
+not field-only shells:
 
 ```
 v12.coi
@@ -143,6 +169,8 @@ ccl pack MyBindings --bind path/to/MyBindings.dll -o mybindings.coi
 Same as assembly-link: public top-level non-generic types only (nested types
 and open generic definitions are skipped; references to open generics and
 delegates map to `object`), no indexers or generic methods, overloads matched
-by arity. Facades carry no constructors in the emitted source (methods and
-fields only); `new` on a facade type is a v1 limitation — call static/instance
-methods and use fields/properties instead.
+by arity. Facade source declares no constructors, but `new Type(args)` still
+works: construction dispatches to the CLR type's matching public constructor
+by arity (validated when a constructor *is* declared). Members whose CLR
+names are not valid Contract identifiers are skipped rather than aliased
+(see "Unemittable members are skipped" above).

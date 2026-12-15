@@ -72,6 +72,11 @@ public class SymbolIndex
     private readonly List<SymbolInfo> _enums = new();
     private readonly Dictionary<string, List<SymbolInfo>> _byUri = new();
 
+    /// <summary>Serializes Build (now driven by debounced background compiles)
+    /// against concurrent reads from request handlers, so a completion/hover
+    /// can never observe a half-cleared index.</summary>
+    private readonly object _gate = new();
+
     /// <summary>XML docs for the stdlib (Contract.Compiler.xml), or null when unavailable.</summary>
     public XmlDocProvider? XmlDocs { get; }
 
@@ -80,7 +85,9 @@ public class SymbolIndex
         XmlDocs = xmlDocs;
     }
 
-    public void Build(CompilationResult result)
+    public void Build(CompilationResult result) { lock (_gate) BuildLocked(result); }
+
+    private void BuildLocked(CompilationResult result)
     {
         _all.Clear();
         _functions.Clear();
@@ -526,7 +533,9 @@ public class SymbolIndex
 
     // ── Resolution ───────────────────────────────────────────────────────────
 
-    public ResolvedTarget? Resolve(CompilationResult result, Position pos)
+    public ResolvedTarget? Resolve(CompilationResult result, Position pos) { lock (_gate) return ResolveLocked(result, pos); }
+
+    private ResolvedTarget? ResolveLocked(CompilationResult result, Position pos)
     {
         var tokens = result.MainTokens;
         var token = TextUtility.FindTokenAt(tokens, pos);
@@ -678,7 +687,9 @@ public class SymbolIndex
 
     // ── Outputs ──────────────────────────────────────────────────────────────
 
-    public List<DocumentSymbol> DocumentSymbols(string uri)
+    public List<DocumentSymbol> DocumentSymbols(string uri) { lock (_gate) return DocumentSymbolsLocked(uri); }
+
+    private List<DocumentSymbol> DocumentSymbolsLocked(string uri)
     {
         if (!_byUri.TryGetValue(uri, out var tops)) return new List<DocumentSymbol>();
         return tops.Select(ToDocumentSymbol).ToList();
@@ -803,7 +814,9 @@ public class SymbolIndex
         { "int", "int64", "long", "string", "bool", "double", "float", "object", "void" };
 
     /// <summary>Completion items for a position, context-aware (member, module, type, or expression).</summary>
-    public CompletionList Completions(CompilationResult result, Position pos)
+    public CompletionList Completions(CompilationResult result, Position pos) { lock (_gate) return CompletionsLocked(result, pos); }
+
+    private CompletionList CompletionsLocked(CompilationResult result, Position pos)
     {
         var items = new List<CompletionItem>();
         var tokens = result.MainTokens;
@@ -1399,7 +1412,9 @@ public class SymbolIndex
     // ── Signature help ───────────────────────────────────────────────────────
 
     /// <summary>Finds the enclosing call at the cursor and builds its signature + active parameter.</summary>
-    public SignatureHelp? SignatureHelp(CompilationResult result, Position pos)
+    public SignatureHelp? SignatureHelp(CompilationResult result, Position pos) { lock (_gate) return SignatureHelpLocked(result, pos); }
+
+    private SignatureHelp? SignatureHelpLocked(CompilationResult result, Position pos)
     {
         var tokens = result.MainTokens;
 
@@ -1507,7 +1522,9 @@ public class SymbolIndex
     // ── Highlight / references ───────────────────────────────────────────────
 
     /// <summary>Highlights the declaration (write) and same-name usages (read) in the main file.</summary>
-    public List<DocumentHighlight> DocumentHighlights(CompilationResult result, Position pos)
+    public List<DocumentHighlight> DocumentHighlights(CompilationResult result, Position pos) { lock (_gate) return DocumentHighlightsLocked(result, pos); }
+
+    private List<DocumentHighlight> DocumentHighlightsLocked(CompilationResult result, Position pos)
     {
         var tokens = result.MainTokens;
         var token = TextUtility.FindTokenAt(tokens, pos);
@@ -1533,7 +1550,9 @@ public class SymbolIndex
     }
 
     /// <summary>Finds all references to a symbol across every file of the compilation.</summary>
-    public List<Location> References(CompilationResult result, Position pos, bool includeDeclaration)
+    public List<Location> References(CompilationResult result, Position pos, bool includeDeclaration) { lock (_gate) return ReferencesLocked(result, pos, includeDeclaration); }
+
+    private List<Location> ReferencesLocked(CompilationResult result, Position pos, bool includeDeclaration)
     {
         var target = Resolve(result, pos);
         if (target?.Symbol == null) return new List<Location>();
@@ -1562,7 +1581,9 @@ public class SymbolIndex
     // ── Semantic token support ───────────────────────────────────────────────
 
     /// <summary>Category of the declaration whose name token starts at the given 1-based position, if any.</summary>
-    public Dictionary<(int Line, int Col), SymbolCategory> DeclarationCategories(string uri)
+    public Dictionary<(int Line, int Col), SymbolCategory> DeclarationCategories(string uri) { lock (_gate) return DeclarationCategoriesLocked(uri); }
+
+    private Dictionary<(int Line, int Col), SymbolCategory> DeclarationCategoriesLocked(string uri)
     {
         var map = new Dictionary<(int, int), SymbolCategory>();
         if (_byUri.TryGetValue(uri, out var tops))
@@ -1578,7 +1599,9 @@ public class SymbolIndex
     }
 
     /// <summary>User-defined type category by name (Contract/Struct/Enum), or null when not a user type.</summary>
-    public SymbolCategory? TypeCategory(string name)
+    public SymbolCategory? TypeCategory(string name) { lock (_gate) return TypeCategoryLocked(name); }
+
+    private SymbolCategory? TypeCategoryLocked(string name)
     {
         if (_contracts.Any(c => c.Name == name)) return SymbolCategory.Contract;
         if (_structs.Any(s => s.Name == name)) return SymbolCategory.Struct;
@@ -1589,7 +1612,9 @@ public class SymbolIndex
     // ── Workspace symbols ─────────────────────────────────────────────────
 
     /// <summary>Searches all indexed symbols by name substring (case-insensitive).</summary>
-    public List<SymbolInformation> WorkspaceSymbols(string query, string? stdlibModuleFilter = null)
+    public List<SymbolInformation> WorkspaceSymbols(string query, string? stdlibModuleFilter = null) { lock (_gate) return WorkspaceSymbolsLocked(query, stdlibModuleFilter); }
+
+    private List<SymbolInformation> WorkspaceSymbolsLocked(string query, string? stdlibModuleFilter = null)
     {
         var results = new List<SymbolInformation>();
         foreach (var s in _all)
@@ -1630,7 +1655,9 @@ public class SymbolIndex
     /// Returns inlay hints for local declarations whose types were inferred by
     /// the analyzer and that have no explicit <c>: T</c> annotation in source.
     /// </summary>
-    public List<InlayHint> InlayHints(string uri, Range range)
+    public List<InlayHint> InlayHints(string uri, Range range) { lock (_gate) return InlayHintsLocked(uri, range); }
+
+    private List<InlayHint> InlayHintsLocked(string uri, Range range)
     {
         var hints = new List<InlayHint>();
         if (!_byUri.TryGetValue(uri, out var tops)) return hints;

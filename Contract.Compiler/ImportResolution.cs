@@ -34,7 +34,19 @@ namespace Contract.Compiler
 
         // Memoizes the declared-namespace of an already-scanned .ct file so a
         // multi-library build scanning the same roots repeatedly does not re-read.
-        private static readonly Dictionary<string, string?> s_namespaceCache = new(StringComparer.OrdinalIgnoreCase);
+        // Validated against the file's last-write time: a cached entry whose
+        // file changed since is recomputed (the previous forever-cache could
+        // serve a stale namespace after an edit in a long-running LSP).
+        private static readonly Dictionary<string, (long Ticks, string? Ns)> s_namespaceCache = new(StringComparer.OrdinalIgnoreCase);
+
+        // Memoized per-root .ct file enumeration for content scans. The scan
+        // itself (walking every directory under each search root) dominated
+        // LSP compile latency when a root is large (a monorepo CWD, or a
+        // .purr/packages tree): it ran in full on every keystroke-triggered
+        // compile. Entries are reused while fresh (5s), or longer (30s) when
+        // the root directory's own mtime is unchanged; the TTL bounds how
+        // long a file added in a nested directory can stay invisible.
+        private static readonly Dictionary<string, (DateTime RootMtimeUtc, DateTime ScannedUtc, string[] Files)> s_ctFileListCache = new(StringComparer.OrdinalIgnoreCase);
 
         // Maps a dotted namespace to the compiled modules (.orbt/.oil) provided by an
         // installed .coi package. One namespace can span several modules — e.g. every
@@ -180,7 +192,7 @@ namespace Contract.Compiler
         private static string? ScanRootForNamespace(string root, string ns)
         {
             // Breadth-first by depth, then by path, so results are deterministic.
-            foreach (var file in EnumerateCtFilesBfs(root))
+            foreach (var file in EnumerateCtFilesCached(root))
             {
                 if (DeclaredNamespace(file) == ns)
                     return file;
@@ -195,7 +207,7 @@ namespace Contract.Compiler
         /// </summary>
         private static IEnumerable<string> ScanRootForFilesWithNamespace(string root, string ns)
         {
-            foreach (var file in EnumerateCtFilesBfs(root))
+            foreach (var file in EnumerateCtFilesCached(root))
             {
                 if (DeclaredNamespace(file) == ns)
                     yield return file;
@@ -252,7 +264,42 @@ namespace Contract.Compiler
             }
         }
 
-        private static IEnumerable<string> EnumerateCtFilesBfs(string root)
+        /// <summary>Cached wrapper over <see cref="EnumerateCtFilesBfsUncached"/>:
+        /// reuses the per-root file list while it is fresh (5s window, or 30s
+        /// while the root directory mtime is unchanged) instead of re-walking
+        /// the whole tree for every namespace import of every compile.</summary>
+        private static string[] EnumerateCtFilesCached(string root)
+        {
+            DateTime rootMtime;
+            try { rootMtime = Directory.GetLastWriteTimeUtc(root); }
+            catch { rootMtime = DateTime.MinValue; }
+
+            DateTime now = DateTime.UtcNow;
+            lock (s_ctFileListCache)
+            {
+                if (s_ctFileListCache.TryGetValue(root, out var hit))
+                {
+                    double ageSeconds = (now - hit.ScannedUtc).TotalSeconds;
+                    if (ageSeconds < 5 || (hit.RootMtimeUtc == rootMtime && ageSeconds < 30))
+                        return hit.Files;
+                }
+            }
+
+            var files = new List<string>();
+            foreach (var f in EnumerateCtFilesBfsUncached(root))
+                files.Add(f);
+            string[] result = files.ToArray();
+
+            lock (s_ctFileListCache)
+            {
+                if (s_ctFileListCache.Count > 64)
+                    s_ctFileListCache.Clear();
+                s_ctFileListCache[root] = (rootMtime, DateTime.UtcNow, result);
+            }
+            return result;
+        }
+
+        private static IEnumerable<string> EnumerateCtFilesBfsUncached(string root)
         {
             var dirs = new Queue<string>();
             dirs.Enqueue(root);
@@ -290,12 +337,24 @@ namespace Contract.Compiler
         /// </summary>
         public static string? DeclaredNamespace(string file)
         {
-            if (!File.Exists(file))
+            long ticks = 0;
+            try
             {
-                lock (s_namespaceCache) { s_namespaceCache[file] = null; }
-                return null;
+                var info = new FileInfo(file);
+                if (!info.Exists)
+                {
+                    lock (s_namespaceCache) { s_namespaceCache[file] = (0, null); }
+                    return null;
+                }
+                ticks = info.LastWriteTimeUtc.Ticks;
             }
-            if (s_namespaceCache.TryGetValue(file, out var cached)) return cached;
+            catch { /* fall through: recompute below */ }
+
+            lock (s_namespaceCache)
+            {
+                if (ticks != 0 && s_namespaceCache.TryGetValue(file, out var cached) && cached.Ticks == ticks)
+                    return cached.Ns;
+            }
 
             string? result = null;
             try
@@ -333,7 +392,7 @@ namespace Contract.Compiler
                 result = null;
             }
 
-            lock (s_namespaceCache) { s_namespaceCache[file] = result; }
+            lock (s_namespaceCache) { s_namespaceCache[file] = (ticks, result); }
             return result;
         }
 

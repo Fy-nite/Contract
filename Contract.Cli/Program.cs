@@ -1,6 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
+using System.Runtime.Loader;
 using Contract.Compiler;
 using Contract.LanguageServer;
 using Contract.Runtime;
@@ -1373,9 +1376,16 @@ Examples:
 
             if (positional.Count == 0) { Error("No package name, project, or compiled module specified."); return 1; }
 
-            // Project pack mode: first positional is a .ctproj settings file or a directory.
+            // Project pack mode: first positional is a .ctproj settings file, or
+            // a directory actually containing one. A bare directory name that
+            // merely collides with an existing folder (e.g. `ccl pack
+            // V12.Bindings` run beside a V12.Bindings/ checkout) must fall
+            // through to the raw name form below.
             string first = positional[0];
-            if (first.EndsWith(".ctproj", StringComparison.OrdinalIgnoreCase) || Directory.Exists(first))
+            bool looksLikeProject =
+                first.EndsWith(".ctproj", StringComparison.OrdinalIgnoreCase)
+                || (Directory.Exists(first) && File.Exists(Path.Combine(first, "contract.ctproj")));
+            if (looksLikeProject)
                 return PackProject(first, binds, output);
 
             // Legacy raw module form: first positional is the package name.
@@ -1417,7 +1427,7 @@ Examples:
         {
             if (args.Length == 0 || args[0] is "-h" or "--help")
             {
-                Console.WriteLine("Usage: ccl bindgen <assembly.dll> [asm2.dll ...] [-o outDir] [--coi name.coi] [--bind dll...] [--emit-path value]");
+                Console.WriteLine("Usage: ccl bindgen <assembly.dll> [asm2.dll ...] [-o outDir] [--coi name.coi] [--bind dll...] [--emit-path value] [--probe dir...]");
                 Console.WriteLine();
                 Console.WriteLine("Generates Contract facade source for every public type in the");
                 Console.WriteLine("target assemblies — one .ct file per namespace (keep them together");
@@ -1438,6 +1448,7 @@ Examples:
             // Positionals = target assemblies; everything else is options.
             var assemblyPaths = new List<string>();
             var binds = new List<string>();
+            var probes = new List<string>();
             string? outDirArg = null;
             string? coiPath = null;
             string? emitPath = null;
@@ -1461,6 +1472,10 @@ Examples:
                         if (++i >= args.Length) { Error("--emit-path requires a path value for the ClrImport Path attribute (exact value, or a directory ending in /)"); return 1; }
                         emitPath = args[i];
                         break;
+                    case "--probe":
+                        if (++i >= args.Length) { Error("--probe requires a directory to search for dependency assemblies"); return 1; }
+                        probes.Add(args[i]);
+                        break;
                     default:
                         if (args[i].StartsWith("-")) { Error($"Unknown option '{args[i]}'"); return 1; }
                         assemblyPaths.Add(args[i]);
@@ -1475,6 +1490,11 @@ Examples:
             try
             {
                 var fullAssemblyPaths = assemblyPaths.Select(Path.GetFullPath).ToList();
+                // Probe target/bind directories, explicit --probe dirs, and the
+                // NuGet cache (via each target's .deps.json closure) so a real
+                // library build output resolves without staging its flat deps.
+                RegisterBindgenResolver(probes.Select(Path.GetFullPath)
+                    .Concat(assemblyPaths.Concat(binds).Select(p => Path.GetDirectoryName(Path.GetFullPath(p))!)));
                 var assemblies = fullAssemblyPaths.Select(System.Reflection.Assembly.LoadFrom).ToList();
                 string asmName = Path.GetFileNameWithoutExtension(assemblyPaths[0]);
 
@@ -1555,11 +1575,152 @@ Examples:
             }
         }
 
+        // ── bindgen dependency probing ────────────────────────────────────
+        // `Assembly.LoadFrom` alone only finds a target assembly's dependencies
+        // when they happen to sit next to `ccl` itself, which fails for real
+        // library build outputs (their NuGet dependencies are not copied flat
+        // beside the target). The resolver probes, in order: explicit --probe
+        // dirs and the target/bind directories, the .deps.json closure found
+        // in those dirs resolved into the NuGet cache (or the dir itself for
+        // app-style outputs), and finally a direct NuGet-cache scan by name.
+        private static readonly List<string> _bindgenProbeDirs = new();
+        private static readonly Dictionary<string, string> _bindgenDepsMap = new(StringComparer.OrdinalIgnoreCase);
+        private static bool _bindgenResolverRegistered;
+
+        private static void RegisterBindgenResolver(IEnumerable<string> probeDirs)
+        {
+            foreach (var dir in probeDirs)
+            {
+                if (!string.IsNullOrEmpty(dir) && !_bindgenProbeDirs.Contains(dir))
+                    _bindgenProbeDirs.Add(dir);
+            }
+            foreach (var dir in _bindgenProbeDirs)
+            {
+                try
+                {
+                    foreach (var deps in Directory.EnumerateFiles(dir, "*.deps.json"))
+                        LoadBindgenDepsMap(deps, dir);
+                }
+                catch { /* probing is best-effort; a missing dir is not fatal */ }
+            }
+            if (_bindgenResolverRegistered) return;
+            _bindgenResolverRegistered = true;
+            AssemblyLoadContext.Default.Resolving += OnBindgenResolving;
+        }
+
+        private static Assembly? OnBindgenResolving(AssemblyLoadContext context, AssemblyName name)
+        {
+            if (string.IsNullOrEmpty(name.Name)) return null;
+            string fileName = name.Name + ".dll";
+
+            Assembly? TryLoad(string? path)
+            {
+                if (string.IsNullOrEmpty(path) || !File.Exists(path)) return null;
+                try { return context.LoadFromAssemblyPath(Path.GetFullPath(path)); }
+                catch { return null; }
+            }
+
+            foreach (var dir in _bindgenProbeDirs)
+            {
+                var hit = TryLoad(Path.Combine(dir, fileName));
+                if (hit != null) return hit;
+            }
+            if (_bindgenDepsMap.TryGetValue(name.Name, out var depsPath))
+            {
+                var hit = TryLoad(depsPath);
+                if (hit != null) return hit;
+            }
+            return TryLoad(FindBindgenNuGetCandidate(name));
+        }
+
+        private static string NuGetCacheRoot()
+            => Environment.GetEnvironmentVariable("NUGET_PACKAGES")
+               ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".nuget", "packages");
+
+        private static void LoadBindgenDepsMap(string depsPath, string baseDir)
+        {
+            try
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(depsPath));
+                if (!doc.RootElement.TryGetProperty("targets", out var targets)) return;
+                string nugetRoot = NuGetCacheRoot();
+                foreach (var target in targets.EnumerateObject())
+                {
+                    foreach (var library in target.Value.EnumerateObject())
+                    {
+                        int slash = library.Name.LastIndexOf('/');
+                        if (slash <= 0) continue;
+                        string id = library.Name[..slash];
+                        string version = library.Name[(slash + 1)..];
+                        if (!library.Value.TryGetProperty("runtime", out var runtime)) continue;
+                        foreach (var asset in runtime.EnumerateObject())
+                        {
+                            string rel = asset.Name.Replace('\\', '/');
+                            if (!rel.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)) continue;
+                            string simple = Path.GetFileNameWithoutExtension(rel);
+                            string localRel = rel.Replace('/', Path.DirectorySeparatorChar);
+                            string[] candidates =
+                            {
+                                Path.Combine(baseDir, localRel),
+                                Path.Combine(nugetRoot, id.ToLowerInvariant(), version, localRel),
+                            };
+                            foreach (var candidate in candidates)
+                            {
+                                if (File.Exists(candidate) && !_bindgenDepsMap.ContainsKey(simple))
+                                    _bindgenDepsMap[simple] = candidate;
+                            }
+                        }
+                    }
+                }
+            }
+            catch { /* a malformed deps.json must not break bindgen */ }
+        }
+
+        private static string? FindBindgenNuGetCandidate(AssemblyName name)
+        {
+            try
+            {
+                string pkgDir = Path.Combine(NuGetCacheRoot(), name.Name!.ToLowerInvariant());
+                if (!Directory.Exists(pkgDir)) return null;
+                string fileName = name.Name + ".dll";
+                string wantedVersion = name.Version != null
+                    ? $"{name.Version.Major}.{name.Version.Minor}.{name.Version.Build}"
+                    : "";
+                string? best = null;
+                int bestScore = -1;
+                foreach (var file in Directory.EnumerateFiles(pkgDir, fileName, SearchOption.AllDirectories))
+                {
+                    var parts = file.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                    int libIndex = Array.IndexOf(parts, "lib");
+                    if (libIndex < 0 || libIndex + 1 >= parts.Length) continue;
+                    string tfm = parts[libIndex + 1];
+                    int score = tfm switch
+                    {
+                        "net10.0" => 100,
+                        "net9.0" => 90,
+                        "net8.0" => 80,
+                        "net7.0" => 70,
+                        "net6.0" => 60,
+                        "netstandard2.1" => 50,
+                        "netstandard2.0" => 40,
+                        _ => tfm.StartsWith("net", StringComparison.OrdinalIgnoreCase) ? 30 : 10,
+                    };
+                    // parts[libIndex - 1] is the package version directory.
+                    if (wantedVersion.Length > 0 && libIndex >= 1
+                        && string.Equals(parts[libIndex - 1], wantedVersion, StringComparison.OrdinalIgnoreCase))
+                        score += 1000;
+                    if (score > bestScore) { bestScore = score; best = file; }
+                }
+                return best;
+            }
+            catch { return null; }
+        }
+
         /// <summary>Collects [ClassBinding] module names (and type names) from an
         /// assembly so bindgen can reserve them — the bound facade owns the name.</summary>
         private static void CollectBindingNames(System.Reflection.Assembly asm, HashSet<string> reserved)
         {
-            foreach (var type in asm.GetTypes())
+            foreach (var type in Contract.Compiler.StandardLibrary.TypeLoader.GetLoadableTypes(asm))
             {
                 foreach (var attr in type.GetCustomAttributesData())
                 {
