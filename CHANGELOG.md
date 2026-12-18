@@ -2,7 +2,7 @@
 
 All notable changes to this project since the last release are documented in this file.
 
-## [Unreleased]
+## Release 1.0
 
 ### Added
 
