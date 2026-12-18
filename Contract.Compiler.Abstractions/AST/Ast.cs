@@ -23,11 +23,36 @@ namespace Contract.Compiler.AST
     /// Named arguments are stored separately in <see cref="NamedArguments"/>
     /// and encoded as <c>@Key=Value</c> in the string pool.
     /// </summary>
+    /// <summary>A typed value parsed from an attribute argument.</summary>
+    public class AttributeArgument : Node
+    {
+        /// <summary>Exact source token text (e.g. a quoted string or negative literal).</summary>
+        public string RawText { get; }
+        /// <summary>Decoded value: string/int/long/double/bool/null/identifier text.</summary>
+        public object? Value { get; }
+        /// <summary>string | int | long | float | bool | null | identifier</summary>
+        public string Kind { get; }
+
+        public AttributeArgument(string rawText, object? value, string kind, int line, int column)
+            : base(line, column)
+        {
+            RawText = rawText;
+            Value = value;
+            Kind = kind;
+        }
+    }
+
     public class AttributeUsage : Node
     {
         public string Name { get; }
         public List<string> Arguments { get; } = new();
         public Dictionary<string, string> NamedArguments { get; } = new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>Typed positional arguments parallel to <see cref="Arguments"/>.</summary>
+        public List<AttributeArgument> TypedArguments { get; } = new();
+        /// <summary>Typed named arguments parallel to <see cref="NamedArguments"/>.</summary>
+        public Dictionary<string, AttributeArgument> TypedNamedArguments { get; } = new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>Absolute source file that contains this application (set by the parser).</summary>
+        public string? SourceFile { get; set; }
 
         public AttributeUsage(string name, int line, int column) : base(line, column)
         {
@@ -237,6 +262,12 @@ namespace Contract.Compiler.AST
         /// <summary>The folded compile-time value of a constant field (int, double, string, bool, or null).</summary>
         public object? ConstantValue { get; set; }
 
+        /// <summary>Field-level attributes.</summary>
+        public List<AttributeUsage> Attributes { get; } = new();
+
+        /// <summary>Absolute source file that declares this field (set by the parser).</summary>
+        public string? SourceFile { get; set; }
+
         public StructField(string name, TypeDescriptor type, int line, int column) : base(line, column)
         {
             Name = name;
@@ -354,6 +385,10 @@ namespace Contract.Compiler.AST
     {
         public string Name { get; }
         public TypeDescriptor Type { get; }
+        /// <summary>Parameter-level attributes (compile-time/tooling).</summary>
+        public List<AttributeUsage> Attributes { get; } = new();
+        /// <summary>Absolute source file that declares this parameter (set by the parser).</summary>
+        public string? SourceFile { get; set; }
 
         public Parameter(string name, TypeDescriptor type, int line, int column) : base(line, column)
         {
@@ -446,6 +481,20 @@ namespace Contract.Compiler.AST
     /// for the <c>(k, v)</c> pair form); codegen picks the index protocol
     /// (array / List / Dict) from those.
     /// </summary>
+    /// <summary>How a <c>for x in iterable</c> loop obtains its elements, chosen
+    /// by the analyzer. Array/List/Dict/StringChars are the built-in fast
+    /// paths; Pattern is the .NET-foreach-style enumerator protocol
+    /// (<c>GetEnumerator()</c> → <c>MoveNext()</c>/<c>Current()</c>) that any
+    /// contract can implement — including the prelude <c>Range</c> type.</summary>
+    public enum IterationKind
+    {
+        Array,
+        List,
+        Dict,
+        StringChars,
+        Pattern
+    }
+
     public class ForInStatement : Statement
     {
         public string Variable { get; }
@@ -459,6 +508,25 @@ namespace Contract.Compiler.AST
         public bool IsDictionary { get; set; }
         /// <summary>True when the iterable is statically known to be an array (ldlen/ldelem protocol).</summary>
         public bool IsArray { get; set; }
+        // ── Enumerator-pattern resolution (set by the analyzer) ───────────
+        /// <summary>Iteration protocol selected for this loop.</summary>
+        public IterationKind Kind { get; set; } = IterationKind.Pattern;
+        /// <summary>Static type of the iterable expression.</summary>
+        public TypeDescriptor? IterableType { get; set; }
+        /// <summary>Pattern loops: substituted enumerator type returned by GetEnumerator().</summary>
+        public TypeDescriptor? EnumeratorType { get; set; }
+        /// <summary>Pattern loops: contract declaring GetEnumerator() (wire-name fallback).</summary>
+        public string? GetEnumeratorContractName { get; set; }
+        /// <summary>Pattern loops: contract declaring MoveNext()/Current() (wire-name fallback).</summary>
+        public string? EnumeratorContractName { get; set; }
+        /// <summary>Pair form: type of the bound key (element.Key field / Dict key).</summary>
+        public TypeDescriptor? ResolvedKeyType { get; set; }
+        /// <summary>Pair form: type of the bound value (element.Value field / Dict value).</summary>
+        public TypeDescriptor? ResolvedValueType { get; set; }
+        /// <summary>Pattern pair form: contract declaring the element's Key field.</summary>
+        public string? KeyFieldContractName { get; set; }
+        /// <summary>Pattern pair form: contract declaring the element's Value field.</summary>
+        public string? ValueFieldContractName { get; set; }
 
         public ForInStatement(string variable, string? valueVariable, Expression iterable, Statement body, int line, int column)
             : base(line, column)

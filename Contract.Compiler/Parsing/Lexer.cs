@@ -218,13 +218,27 @@ namespace Contract.Compiler.Parsing
         private Token ReadString()
         {
             int start = _position;
+            int startLine = _line;
             int startColumn = _column;
             _position++; // Skip opening quote
             _column++;
 
-            while (_position < _source.Length && _source[_position] != '"')
+            bool terminated = false;
+            while (_position < _source.Length)
             {
-                if (_source[_position] == '\\' && _position + 1 < _source.Length)
+                char ch = _source[_position];
+                if (ch == '"')
+                {
+                    terminated = true;
+                    break;
+                }
+                // String literals are single-line: a raw newline means the
+                // closing quote was forgotten. Stop here so the rest of the
+                // file still lexes/parses normally instead of being swallowed
+                // into one giant unterminated token.
+                if (ch == '\n' || ch == '\r') break;
+
+                if (ch == '\\' && _position + 1 < _source.Length)
                 {
                     _position += 2; // Skip escape sequence
                     _column += 2;
@@ -236,15 +250,20 @@ namespace Contract.Compiler.Parsing
                 }
             }
 
-            if (_position < _source.Length)
+            if (terminated)
             {
                 _position++; // Skip closing quote
                 _column++;
             }
+            else
+            {
+                _diagnostics.AddError("Unterminated string literal", startLine, startColumn, _sourceFile,
+                    code: "CT1001", endLine: _line, endColumn: _column);
+            }
 
             string text = _source.Substring(start, _position - start);
             bool interpolated = ContainsInterpolation(text);
-            return new Token(interpolated ? TokenType.InterpolatedString : TokenType.StringLiteral, text, _line, startColumn, _position - start);
+            return new Token(interpolated ? TokenType.InterpolatedString : TokenType.StringLiteral, text, _line, startColumn, _position - start, hasError: !terminated);
         }
 
         private static bool ContainsInterpolation(string text)
@@ -470,7 +489,7 @@ namespace Contract.Compiler.Parsing
                     }
                     break;
                 default:
-                    _diagnostics.AddError($"Unexpected character: {c}", _line, _column, _sourceFile);
+                    _diagnostics.AddError($"Unexpected character: {c}", _line, _column, _sourceFile, code: "CT1002");
                     _position++;
                     _column++;
                     // Skip unexpected characters - don't return a token

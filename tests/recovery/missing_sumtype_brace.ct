@@ -1,0 +1,11 @@
+type Shape {
+    Circle(r: int),
+    Rect(w: int, h: int)
+// missing sum type brace
+Contract T {
+    static fn Main() {
+        var v = 1;
+    }
+}
+
+// EXPECT-ERROR: 3:25

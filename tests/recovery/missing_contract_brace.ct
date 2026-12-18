@@ -1,0 +1,12 @@
+import __builtin.std;
+Contract T {
+    static fn Main() {
+        IO.Println("a");
+    }
+
+    static fn Other() {
+        IO.Println("c");
+    }
+// missing contract closing brace
+
+// EXPECT-ERROR: 9:6

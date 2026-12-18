@@ -118,7 +118,7 @@ Contract Program {
 
         let data = 1..20;
         IO.Print("Source: 1..20, length=");
-        IO.Println(Convert.ToString(data.Length));
+        IO.Println(Convert.ToString(data.Count()));
 
         // Count even numbers
         var evenCount: int = 0;
@@ -141,7 +141,7 @@ Contract Program {
         IO.Println(Convert.ToString(oddSum));
 
         // Transform: square each number
-        var squared: int[] = new int[data.Length];
+        var squared: int[] = new int[data.Count()];
         var idx: int = 0;
         for (n : data) {
             squared[idx] = square(n);
@@ -182,7 +182,7 @@ Contract Program {
         };
 
         // Apply transformations step by step
-        let step1 = filterEvens(1..10);
+        let step1 = filterEvens((1..10).ToArray());
         printArray(step1, "Evens from 1..10: ");
 
         let step2 = doubleAll(step1);
@@ -204,7 +204,7 @@ Contract Program {
         IO.Println("=== Using Pipes for Data Flow ===");
 
         // Pipe-oriented processing
-        let odds = filterOdds(1..10);
+        let odds = filterOdds((1..10).ToArray());
         printArray(odds, "Odds: ");
 
         var total: int = 0;
@@ -215,7 +215,7 @@ Contract Program {
         IO.Println(Convert.ToString(total));
 
         // Build a result step by step
-        let evens = filterEvens(1..20);
+        let evens = filterEvens((1..20).ToArray());
         let doubledEvens = doubleAll(evens);
         let sumResult = sum(doubledEvens);
         IO.Print("Sum of doubled evens from 1..20: ");

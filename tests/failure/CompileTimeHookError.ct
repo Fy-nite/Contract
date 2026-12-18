@@ -1,0 +1,18 @@
+import __builtin.std;
+import __builtin.compile;
+
+Contract Reject : Attribute {
+    constructor(reason: string) {
+    }
+
+    <CompileTime>
+    static fn OnApply() {
+        Compile.Error("rejected: " + Compile.ArgString(0));
+    }
+}
+
+<Reject("bad contract")>
+Contract Bad {
+    static fn Main() {
+    }
+}

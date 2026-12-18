@@ -1,0 +1,13 @@
+Contract T {
+    static fn Main() {
+        var a = 1;
+        if (a == 1) {
+            var b = 2;
+        else {
+            var c = 3;
+        }
+        var d = 4;
+    }
+}
+
+// EXPECT-ERROR: 5:23

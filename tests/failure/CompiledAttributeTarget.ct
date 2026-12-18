@@ -1,0 +1,13 @@
+import __builtin.std;
+import "../success/compiled_attr_lib.orbt";
+
+// Compiled AttributeUsage metadata must still restrict targets.
+<CompiledTag("bad", 1)>
+fn disallowed() -> int {
+    return 1;
+}
+
+Contract P {
+    static fn Main() {
+    }
+}

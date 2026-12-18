@@ -1,0 +1,15 @@
+import __builtin.std;
+import "testing_lib.orbt";
+
+// TestSuite and Assert from a compiled module: convention discovery and the
+// generated run_tests/Main still work via the compiled hook.
+<TestSuite>
+Contract CompiledTests {
+    static fn test_math() {
+        Assert.EqualI(2 + 2, 4, "math");
+    }
+
+    static fn test_ok() {
+        Assert.True(true, "ok");
+    }
+}

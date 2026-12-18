@@ -1,0 +1,46 @@
+import __builtin.std;
+
+// Non-capturing lambdas are cached in a per-site static delegate field:
+// evaluating the same lambda expression repeatedly returns the same delegate
+// instead of allocating a new one. This exercises the cached path in a
+// contract method, a top-level function, and inside a loop.
+
+fn TopLevelApply() -> int {
+    let inc = fun x -> x + 1;
+    return 41 |> inc;
+}
+
+Contract Widget {
+    fn Apply(x: int) -> int {
+        let twice = fun y -> y + y;
+        return x |> twice;
+    }
+
+    static fn Main() {
+        let w = new Widget();
+        IO.Println(w.Apply(TopLevelApply()));   // 84
+
+        var total: int = 0;
+        var i: int = 0;
+        while (i < 100) {
+            let nums: List<int> = List.Create();
+            List.Add(nums, 1);
+            List.Add(nums, 2);
+            List.Add(nums, 3);
+            // Non-capturing lambda evaluated on every iteration: one cached
+            // delegate instance serves all 100 calls.
+            let doubled: List<int> = List.Map(nums, fun x -> x * 2);
+            total += List.Reduce(doubled, fun (acc, x) -> acc + x, 0);
+            i += 1;
+        }
+        IO.Println(total);                     // 1200
+
+        // Capturing lambdas still allocate a delegate per creation and share
+        // the enclosing variable by reference.
+        var n: int = 0;
+        let bump = fun -> { n += 1; };
+        bump();
+        bump();
+        IO.Println(n);                         // 2
+    }
+}

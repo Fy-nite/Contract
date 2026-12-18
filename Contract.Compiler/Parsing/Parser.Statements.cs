@@ -77,22 +77,23 @@ namespace Contract.Compiler.Parsing
             }
             else if (Match(TokenType.Match))
             {
+                int errorsBefore = _diagnostics.ErrorCount;
                 var matchExpr = ParseMatchExpression();
-                Consume(TokenType.Semicolon, "Expected ';' after match expression");
+                ExpectSemicolon("Expected ';' after match expression", errorsBefore);
                 return new ExpressionStatement(matchExpr, matchExpr.Line, matchExpr.Column);
             }
             else if (Match(TokenType.Break))
             {
                 int line = Previous.Line;
                 int column = Previous.Column;
-                Consume(TokenType.Semicolon, "Expected ';' after 'break'");
+                ExpectSemicolon("Expected ';' after 'break'");
                 return new BreakStatement(line, column);
             }
             else if (Match(TokenType.Continue))
             {
                 int line = Previous.Line;
                 int column = Previous.Column;
-                Consume(TokenType.Semicolon, "Expected ';' after 'continue'");
+                ExpectSemicolon("Expected ';' after 'continue'");
                 return new ContinueStatement(line, column);
             }
             else if (Match(TokenType.Return))
@@ -137,9 +138,10 @@ namespace Contract.Compiler.Parsing
                 Consume(TokenType.RParen, "Expected ')' after destructuring names");
 
                 Expression? init = null;
+                int initErrors = _diagnostics.ErrorCount;
                 if (Match(TokenType.Assign))
                     init = ApplyImplicitLambda(ParseExpression(), Previous.Line, Previous.Column);
-                Consume(TokenType.Semicolon, "Expected ';' after variable declaration");
+                ExpectSemicolon("Expected ';' after variable declaration", initErrors);
                 decl.Initializer = init;
                 return decl;
             }
@@ -156,12 +158,13 @@ namespace Contract.Compiler.Parsing
             }
 
             Expression? initializer = null;
+            int initializerErrors = _diagnostics.ErrorCount;
             if (Match(TokenType.Assign))
             {
                 initializer = ApplyImplicitLambda(ParseExpression(), Previous.Line, Previous.Column);
             }
 
-            Consume(TokenType.Semicolon, "Expected ';' after variable declaration");
+            ExpectSemicolon("Expected ';' after variable declaration", initializerErrors);
 
             return new VariableDeclaration(name, TypeDescriptor.Parse(type), initializer, line, column) { IsMutable = isMutable, HasExplicitType = hasExplicitType };
         }
@@ -200,7 +203,7 @@ namespace Contract.Compiler.Parsing
             return new WhileStatement(condition, body, line, column);
         }
 
-        private ForStatement ParseForStatement()
+        private Statement ParseForStatement()
         {
             int line = Previous.Line;
             int column = Previous.Column;
@@ -244,12 +247,8 @@ namespace Contract.Compiler.Parsing
             return new ForStatement(initializer, condition, update, body, line, column);
         }
 
-        private ForStatement ParseForEachStatement(int line, int column)
+        private Statement ParseForEachStatement(int line, int column)
         {
-            int temp = ++_forTempCounter;
-            string arrName = $"__forArr_{temp}";
-            string idxName = $"__forIdx_{temp}";
-
             Consume(TokenType.Identifier, "Expected loop variable name");
             string itemName = Previous.Text;
             Consume(TokenType.Colon, "Expected ':' after loop variable");
@@ -257,38 +256,12 @@ namespace Contract.Compiler.Parsing
             Consume(TokenType.RParen, "Expected ')' after foreach collection");
             var body = ParseStatement();
 
-            var arrDecl = new VariableDeclaration(
-                arrName, TypeDescriptor.Empty, collection, line, column);
-            var idxDecl = new VariableDeclaration(
-                idxName, TypeDescriptor.Empty, new LiteralExpression(0, line, column), line, column);
-
-            var initBlock = new BlockStatement(line, column);
-            initBlock.Statements.Add(arrDecl);
-            initBlock.Statements.Add(idxDecl);
-
-            var lengthCall = new CallExpression(
-                new MemberExpression(new IdentifierExpression("Array", line, column), "Length", line, column),
-                line, column);
-            lengthCall.Arguments.Add(new IdentifierExpression(arrName, line, column));
-            var condition = new BinaryExpression(
-                new IdentifierExpression(idxName, line, column), "<", lengthCall, line, column);
-
-            var update = new BinaryExpression(
-                new IdentifierExpression(idxName, line, column), "+=",
-                new LiteralExpression(1, line, column), line, column);
-
-            var itemDecl = new VariableDeclaration(
-                itemName, TypeDescriptor.Empty,
-                new IndexExpression(
-                    new IdentifierExpression(arrName, line, column),
-                    new IdentifierExpression(idxName, line, column),
-                    line, column),
-                line, column);
-            var bodyBlock = new BlockStatement(line, column);
-            bodyBlock.Statements.Add(itemDecl);
-            bodyBlock.Statements.Add(body);
-
-            return new ForStatement(initBlock, condition, update, bodyBlock, line, column);
+            // foreach is the same loop as for-in (.NET foreach semantics):
+            // the analyzer selects an iteration protocol from the
+            // collection's static type — array, string characters,
+            // List/Dict fast paths, or the GetEnumerator/MoveNext/Current
+            // pattern any contract can implement.
+            return new ForInStatement(itemName, null, collection, body, line, column);
         }
 
         private bool CheckForIn()
@@ -425,7 +398,9 @@ namespace Contract.Compiler.Parsing
 
             Consume(TokenType.LBrace, "Expected '{' after switch expression");
 
-            while (!Check(TokenType.RBrace) && !IsAtEnd())
+            // Case / else are valid here, so only declaration boundaries stop
+            // the outer switch loop (a missing '}' before the next member).
+            while (!Check(TokenType.RBrace) && !AtDeclarationBoundary())
             {
                 int startPos = _current;
                 if (Match(TokenType.Case))
@@ -448,7 +423,7 @@ namespace Contract.Compiler.Parsing
                     Consume(TokenType.Colon, "Expected ':' after case value");
 
                     var caseStatements = new List<Statement>();
-                    while (!Check(TokenType.Case) && !Check(TokenType.Else) && !Check(TokenType.RBrace) && !IsAtEnd())
+                    while (!Check(TokenType.Case) && !Check(TokenType.Else) && !Check(TokenType.RBrace) && !AtBlockBoundary())
                     {
                         int caseStartPos = _current;
                         caseStatements.Add(ParseStatement());
@@ -468,7 +443,7 @@ namespace Contract.Compiler.Parsing
                     Consume(TokenType.Colon, "Expected ':' after 'else'");
 
                     var elseStatements = new List<Statement>();
-                    while (!Check(TokenType.RBrace) && !IsAtEnd())
+                    while (!Check(TokenType.RBrace) && !AtBlockBoundary())
                     {
                         int elseStartPos = _current;
                         elseStatements.Add(ParseStatement());
@@ -495,7 +470,7 @@ namespace Contract.Compiler.Parsing
                 }
             }
 
-            Consume(TokenType.RBrace, "Expected '}' after switch body");
+            ExpectClosing(TokenType.RBrace, "Expected '}' after switch body");
 
             return switchStmt;
         }
@@ -506,12 +481,13 @@ namespace Contract.Compiler.Parsing
             int column = Previous.Column;
 
             Expression? value = null;
+            int valueErrors = _diagnostics.ErrorCount;
             if (!Check(TokenType.Semicolon))
             {
                 value = ParseExpression();
             }
 
-            Consume(TokenType.Semicolon, "Expected ';' after return statement");
+            ExpectSemicolon("Expected ';' after return statement", valueErrors);
 
             return new ReturnStatement(value, line, column);
         }
@@ -571,16 +547,18 @@ namespace Contract.Compiler.Parsing
             int line = Previous.Line;
             int column = Previous.Column;
 
+            int valueErrors = _diagnostics.ErrorCount;
             var value = ParseExpression();
-            Consume(TokenType.Semicolon, "Expected ';' after throw");
+            ExpectSemicolon("Expected ';' after throw", valueErrors);
 
             return new ThrowStatement(value, line, column);
         }
 
         private ExpressionStatement ParseExpressionStatement()
         {
+            int errorsBefore = _diagnostics.ErrorCount;
             var expr = ParseExpression();
-            Consume(TokenType.Semicolon, "Expected ';' after expression");
+            ExpectSemicolon("Expected ';' after expression", errorsBefore);
             return new ExpressionStatement(expr, expr.Line, expr.Column);
         }
     }

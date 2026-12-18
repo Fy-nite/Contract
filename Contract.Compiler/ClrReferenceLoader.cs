@@ -34,7 +34,8 @@ public static class ClrReferenceLoader
         string? fileName,
         IEnumerable<Assembly>? explicitAssemblies,
         DiagnosticBag? diagnostics = null,
-        IEnumerable<string>? reservedNames = null)
+        IEnumerable<string>? reservedNames = null,
+        MetadataAssemblySession? metadata = null)
     {
         var assemblies = new List<Assembly>();
         if (explicitAssemblies != null)
@@ -53,7 +54,9 @@ public static class ClrReferenceLoader
                     : attr.NamedArguments.TryGetValue("Name", out var named) ? named
                     : attr.Arguments.FirstOrDefault();
                 if (string.IsNullOrEmpty(target)) continue;
-                var asm = ResolveAssembly(target!, sourceDir);
+                var asm = metadata != null
+                    ? metadata.ResolveAssembly(target!, sourceDir)
+                    : ResolveAssembly(target!, sourceDir);
                 if (asm == null)
                 {
                     diagnostics?.AddError(
@@ -67,6 +70,68 @@ public static class ClrReferenceLoader
 
         LinkAssemblies(program, assemblies, reservedNames);
     }
+
+    /// <summary>
+    /// Resolves a project's <c>LinkAssemblies</c> entries to assembly file paths
+    /// without loading them. Path entries are relative to the project root;
+    /// simple names are matched against the project's installed binding
+    /// assemblies (<paramref name="knownAssemblyPaths"/>). Unresolved entries are
+    /// reported on <paramref name="diagnostics"/> when supplied.
+    /// </summary>
+    public static List<string> ResolveProjectLinkAssemblyPaths(
+        ContractProject project,
+        IEnumerable<string>? knownAssemblyPaths = null,
+        DiagnosticBag? diagnostics = null)
+    {
+        var result = new List<string>();
+        if (project.LinkAssemblies == null) return result;
+
+        var byName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (knownAssemblyPaths != null)
+        {
+            foreach (var known in knownAssemblyPaths)
+            {
+                if (string.IsNullOrWhiteSpace(known)) continue;
+                string full;
+                try { full = Path.GetFullPath(known); } catch { continue; }
+                if (!File.Exists(full)) continue;
+                string simple = Path.GetFileNameWithoutExtension(full);
+                byName.TryAdd(simple, full);
+            }
+        }
+
+        foreach (var spec in project.LinkAssemblies)
+        {
+            if (string.IsNullOrWhiteSpace(spec)) continue;
+            string clean = spec.Trim().Trim('"');
+            bool pathLike = clean.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)
+                || clean.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                || clean.Contains('/') || clean.Contains('\\');
+            string? resolved = null;
+            if (pathLike)
+            {
+                string candidate = Path.IsPathRooted(clean)
+                    ? clean
+                    : Path.Combine(project.RootPath ?? Environment.CurrentDirectory, clean);
+                if (File.Exists(candidate))
+                    resolved = Path.GetFullPath(candidate);
+            }
+            else if (byName.TryGetValue(clean, out var knownPath))
+            {
+                resolved = knownPath;
+            }
+
+            if (resolved != null)
+            {
+                if (!result.Contains(resolved, StringComparer.OrdinalIgnoreCase))
+                    result.Add(resolved);
+                continue;
+            }
+            diagnostics?.AddError($"Linked assembly not found: {spec}", 1, 1);
+        }
+        return result;
+    }
+
     /// <summary>
     /// Synthesizes Contract declarations for every public type in each linked
     /// assembly into <paramref name="program"/>. Idempotent: a type already
@@ -91,7 +156,7 @@ public static class ClrReferenceLoader
                 if (t.IsNested) continue;
                 if (t.IsGenericTypeDefinition) continue;
                 if (t.IsPointer || t.IsByRef) continue;
-                if (typeof(Delegate).IsAssignableFrom(t)) continue;   // no callable facade
+                if (MetadataReflection.IsDelegateType(t)) continue;   // no callable facade
                 types.Add(t);
             }
         }
@@ -126,7 +191,7 @@ public static class ClrReferenceLoader
             var (ns, shortName) = SplitQualifiedName(full);
             taken.Add(shortName);
             var enumDecl = new EnumDeclaration(shortName, 1, 1) { Namespace = ns, IsExternal = true };
-            foreach (var name in Enum.GetNames(t))
+            foreach (var name in MetadataReflection.GetEnumNames(t))
                 enumDecl.Members.Add(name);
             program.Enums.Add(enumDecl);
         }
@@ -136,7 +201,7 @@ public static class ClrReferenceLoader
         foreach (var t in types)
         {
             if (t.IsEnum) continue;
-            if (typeof(Delegate).IsAssignableFrom(t)) continue;
+            if (MetadataReflection.IsDelegateType(t)) continue;
 
             string full = typeNames[t];
             if (!taken.Add(full)) continue;
@@ -160,7 +225,7 @@ public static class ClrReferenceLoader
             if (!(t.IsAbstract && t.IsSealed)) continue;   // C# static class
             foreach (var m in t.GetMethods(BindingFlags.Public | BindingFlags.Static))
             {
-                if (!m.GetCustomAttributesData().Any(a => a.AttributeType.Name == "ExtensionAttribute")) continue;
+                if (!MetadataReflection.HasAttribute(m, "ExtensionAttribute")) continue;
                 if (m.IsGenericMethod || m.ContainsGenericParameters) continue;
 
                 var ps = m.GetParameters();
@@ -327,25 +392,26 @@ public static class ClrReferenceLoader
             return element == null ? null : new TypeDescriptor.ArrayOf(element);
         }
 
-        var underlying = Nullable.GetUnderlyingType(t);
+        var underlying = MetadataReflection.GetNullableUnderlying(t);
         if (underlying != null) return MapType(underlying, typeNames);
 
-        if (t == typeof(void)) return new TypeDescriptor.Named("void");
-        if (t == typeof(string)) return new TypeDescriptor.Named("string");
-        if (t == typeof(bool)) return new TypeDescriptor.Named("bool");
-        if (t == typeof(double)) return new TypeDescriptor.Named("double");
-        if (t == typeof(float)) return new TypeDescriptor.Named("float");
-        if (t == typeof(long) || t == typeof(ulong)) return new TypeDescriptor.Named("int64");
-        if (t == typeof(int) || t == typeof(uint) || t == typeof(short)
-            || t == typeof(ushort) || t == typeof(byte) || t == typeof(sbyte))
+        string? full = t.FullName;
+        if (full == "System.Void") return new TypeDescriptor.Named("void");
+        if (full == "System.String") return new TypeDescriptor.Named("string");
+        if (full == "System.Boolean") return new TypeDescriptor.Named("bool");
+        if (full == "System.Double") return new TypeDescriptor.Named("double");
+        if (full == "System.Single") return new TypeDescriptor.Named("float");
+        if (full is "System.Int64" or "System.UInt64") return new TypeDescriptor.Named("int64");
+        if (full is "System.Int32" or "System.UInt32" or "System.Int16"
+            or "System.UInt16" or "System.Byte" or "System.SByte")
             return new TypeDescriptor.Named("int");
-        if (t == typeof(object)) return new TypeDescriptor.Named("object");
+        if (full == "System.Object") return new TypeDescriptor.Named("object");
         if (t.IsEnum) return new TypeDescriptor.Named("int");
 
         if (t.IsGenericType) return new TypeDescriptor.Named("object");   // List<T>, etc.
 
-        if (typeNames.TryGetValue(t, out var full))
-            return new TypeDescriptor.Named(full);
+        if (typeNames.TryGetValue(t, out var fullName))
+            return new TypeDescriptor.Named(fullName);
 
         return new TypeDescriptor.Named("object");
     }

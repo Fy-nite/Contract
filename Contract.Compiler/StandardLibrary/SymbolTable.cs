@@ -3,58 +3,16 @@ using System.Reflection;
 using System.Collections.Generic;
 using System.Linq;
 using Contract.Compiler.AST;
-using ObjektRT.Core.Attributes;
 
 namespace Contract.Compiler.StandardLibrary
 {
-    public class ExternalMethod
-    {
-        public string ClassName { get; }
-        public string MethodName { get; }
-        public MethodInfo Info { get; }
-
-        /// <summary>
-        /// True when the method was reached through an instance-style member
-        /// chain (<c>this.Module.Classes.Add(node)</c>) on an external helper
-        /// module that is really a static call carrying the receiver as its
-        /// first argument (<c>List.Add(this.Module.Classes, node)</c>). The
-        /// codegen must push the receiver expression first, then the arguments.
-        /// </summary>
-        public bool ReceiverAsFirstArg { get; set; }
-
-        public ExternalMethod(string className, string methodName, MethodInfo info)
-        {
-            ClassName = className;
-            MethodName = methodName;
-            Info = info;
-        }
-    }
-
-    public class ExternalField
-    {
-        public string ClassName { get; }
-        public string FieldName { get; }
-        public MemberInfo Info { get; }
-        public Type FieldType { get; }
-        public bool IsProperty { get; }
-
-        public ExternalField(string className, string fieldName, MemberInfo info, Type fieldType, bool isProperty)
-        {
-            ClassName = className;
-            FieldName = fieldName;
-            Info = info;
-            FieldType = fieldType;
-            IsProperty = isProperty;
-        }
-    }
-
     public class SymbolTable
     {
         // Each module maps a method name to its overloads (a list, so
         // same-name methods with different signatures coexist).
         private readonly Dictionary<string, Dictionary<string, List<ExternalMethod>>> _externalBindings = new();
         private readonly Dictionary<string, Dictionary<string, ExternalField>> _externalFields = new();
-        private readonly Dictionary<string, List<ConstructorInfo>> _externalAttributeCtors = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, List<ExternalConstructorInfo>> _externalAttributeCtors = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, ContractDeclaration> _userContracts = new();
         private readonly Dictionary<string, StructDeclaration> _userStructs = new();
         private readonly List<string> _importedNamespaces = new();
@@ -81,9 +39,9 @@ namespace Contract.Compiler.StandardLibrary
         {
             foreach (var type in TypeLoader.GetLoadableTypes(assembly))
             {
-                var classAttr = type.GetCustomAttribute<ClassBindingAttribute>();
-                if (classAttr == null) continue;
-                RegisterExternalType(classAttr.Name, type);
+                string? className = MetadataReflection.GetAttributeStringArg(type, "ClassBindingAttribute", out bool found);
+                if (!found) continue;
+                RegisterExternalType(className ?? type.Name, type);
             }
         }
 
@@ -104,80 +62,89 @@ namespace Contract.Compiler.StandardLibrary
             if (!_externalFields.ContainsKey(className))
                 _externalFields[className] = new();
 
-            var bindingAttr = type.GetCustomAttribute<ObjektRT.Core.Attributes.ClassBindingAttribute>();
-            string wireName = bindingAttr?.Name
+            string? bindingArg = MetadataReflection.GetAttributeStringArg(type, "ClassBindingAttribute", out _);
+            string wireName = bindingArg
                 ?? (className.Contains('.') ? className[(className.LastIndexOf('.') + 1)..] : className);
+            string declaringFullName = type.FullName ?? type.Name;
 
             foreach (var method in type.GetMethods(BindingFlags.Public | BindingFlags.Static | BindingFlags.Instance | BindingFlags.DeclaredOnly))
             {
                 if (method.IsSpecialName) continue; // property accessors, operators
-                var methodAttr = method.GetCustomAttribute<MethodBindingAttribute>();
-                string name = methodAttr?.Name ?? method.Name;
+                string? methodAttrName = MetadataReflection.GetAttributeStringArg(method, "MethodBindingAttribute", out _);
+                string name = methodAttrName ?? method.Name;
                 if (!_externalBindings[className].TryGetValue(name, out var list))
                     _externalBindings[className][name] = list = new();
-                list.Add(new ExternalMethod(wireName, name, method));
+                list.Add(new ExternalMethod(
+                    wireName, name, declaringFullName,
+                    isStatic: method.IsStatic, isPublic: method.IsPublic,
+                    returnType: MetadataReflection.ToTypeRef(method.ReturnType),
+                    parameters: MetadataReflection.Parameters(method.GetParameters()),
+                    isGenericMethod: method.IsGenericMethod));
             }
 
             // Expose public fields + properties (everything) for binding
             foreach (var field in type.GetFields(BindingFlags.Public | BindingFlags.Static | BindingFlags.Instance))
             {
                 if (field.IsSpecialName) continue;
-                var fieldAttr = field.GetCustomAttribute<FieldBindingAttribute>();
-                string name = fieldAttr?.Name ?? field.Name;
+                string? fieldAttrName = MetadataReflection.GetAttributeStringArg(field, "FieldBindingAttribute", out _);
+                string name = fieldAttrName ?? field.Name;
                 if (!_externalFields[className].ContainsKey(name))
-                    _externalFields[className][name] = new ExternalField(wireName, name, field, field.FieldType, false);
+                    _externalFields[className][name] = new ExternalField(
+                        wireName, name, MetadataReflection.ToTypeRef(field.FieldType),
+                        isProperty: false, isStatic: field.IsStatic, isPublic: field.IsPublic);
             }
             foreach (var prop in type.GetProperties(BindingFlags.Public | BindingFlags.Static | BindingFlags.Instance))
             {
                 if (prop.IsSpecialName) continue;
-                var propAttr = prop.GetCustomAttribute<FieldBindingAttribute>();
-                string name = propAttr?.Name ?? prop.Name;
+                string? propAttrName = MetadataReflection.GetAttributeStringArg(prop, "FieldBindingAttribute", out _);
+                string name = propAttrName ?? prop.Name;
                 // Accessor check: need at least getter or setter
                 if (prop.GetMethod == null && prop.SetMethod == null) continue;
                 if (!_externalFields[className].ContainsKey(name))
-                    _externalFields[className][name] = new ExternalField(wireName, name, prop, prop.PropertyType, true);
+                {
+                    bool isStatic = (prop.GetMethod ?? prop.SetMethod)!.IsStatic;
+                    _externalFields[className][name] = new ExternalField(
+                        wireName, name, MetadataReflection.ToTypeRef(prop.PropertyType),
+                        isProperty: true, isStatic: isStatic, isPublic: true);
+                }
             }
 
             // Register attribute constructors (for any arity C# attribute exposure)
-            if (type.IsSubclassOf(typeof(Attribute)) || type == typeof(Attribute))
+            if (MetadataReflection.IsAttributeType(type))
             {
-                var ctors = type.GetConstructors(BindingFlags.Public | BindingFlags.Instance).ToList();
+                var ctors = type.GetConstructors(BindingFlags.Public | BindingFlags.Instance)
+                    .Select(c => new ExternalConstructorInfo(MetadataReflection.Parameters(c.GetParameters())))
+                    .ToList();
                 if (ctors.Count > 0)
                 {
                     string shortAttrName = type.Name.EndsWith("Attribute", StringComparison.Ordinal) ? type.Name[..^9] : type.Name;
-                    // register under both full CLR name and short attribute name for lookup
-                    if (!_externalAttributeCtors.ContainsKey(shortAttrName))
-                        _externalAttributeCtors[shortAttrName] = new();
-                    // dedup by signature
-                    foreach (var c in ctors)
-                        if (!_externalAttributeCtors[shortAttrName].Any(existing => existing.GetParameters().Length == c.GetParameters().Length && existing.GetParameters().Select(p => p.ParameterType) .SequenceEqual(c.GetParameters().Select(p=>p.ParameterType))))
-                            _externalAttributeCtors[shortAttrName].Add(c);
-
-                    string fullKey = type.FullName ?? className;
-                    if (!_externalAttributeCtors.ContainsKey(fullKey))
-                        _externalAttributeCtors[fullKey] = new();
-                    foreach (var c in ctors)
-                        if (!_externalAttributeCtors[fullKey].Any(existing => existing.GetParameters().Length == c.GetParameters().Length))
-                            _externalAttributeCtors[fullKey].Add(c);
-
-                    // Also register under wire name if different
-                    if (wireName != shortAttrName && wireName != fullKey)
+                    void AddCtors(string key, bool signatureDedup)
                     {
-                        if (!_externalAttributeCtors.ContainsKey(wireName))
-                            _externalAttributeCtors[wireName] = new();
+                        if (!_externalAttributeCtors.TryGetValue(key, out var existing))
+                            _externalAttributeCtors[key] = existing = new();
                         foreach (var c in ctors)
-                            if (!_externalAttributeCtors[wireName].Any(existing => existing.GetParameters().Length == c.GetParameters().Length))
-                                _externalAttributeCtors[wireName].Add(c);
+                        {
+                            bool dup = signatureDedup
+                                ? existing.Any(e => e.Parameters.Count == c.Parameters.Count
+                                    && e.Parameters.Select(p => p.Type.FullName).SequenceEqual(c.Parameters.Select(p => p.Type.FullName)))
+                                : existing.Any(e => e.Parameters.Count == c.Parameters.Count);
+                            if (!dup) existing.Add(c);
+                        }
                     }
+
+                    AddCtors(shortAttrName, signatureDedup: true);
+                    string fullKey = type.FullName ?? className;
+                    AddCtors(fullKey, signatureDedup: false);
+                    if (wireName != shortAttrName && wireName != fullKey)
+                        AddCtors(wireName, signatureDedup: false);
                 }
             }
-            // Also register attribute ctors for non-Attribute types used as attribute source via ClrImport scanning
-            // (generic attributes like MyAttr<T> may be discovered via RegisterAssembly scanning all types)
-            // To support <SomeCSharpAttr> where SomeCSharpAttr is a ClassBinding type not subclassing Attribute,
-            // we still store its ctors if someone marks it with [AttributeUsage] — the SymbolTable fallback will handle it.
-            if (type.GetCustomAttribute<AttributeUsageAttribute>() != null)
+            // Also register attribute ctors for types used as attribute source via ClrImport scanning.
+            if (MetadataReflection.HasAttribute(type, "AttributeUsageAttribute"))
             {
-                var ctors = type.GetConstructors(BindingFlags.Public | BindingFlags.Instance).ToList();
+                var ctors = type.GetConstructors(BindingFlags.Public | BindingFlags.Instance)
+                    .Select(c => new ExternalConstructorInfo(MetadataReflection.Parameters(c.GetParameters())))
+                    .ToList();
                 if (ctors.Count > 0)
                 {
                     string key = type.Name.EndsWith("Attribute", StringComparison.Ordinal) ? type.Name[..^9] : type.Name;
@@ -294,7 +261,7 @@ namespace Contract.Compiler.StandardLibrary
                     string? resolved = ResolveModuleName(GetShadowWireName(className) ?? className);
                     if (resolved != null && _externalBindings[resolved].TryGetValue(methodName, out var slist) && slist.Count > 0)
                     {
-                        var m = slist.FirstOrDefault(x => x.Info.GetParameters().Length == argCount);
+                        var m = slist.FirstOrDefault(x => x.ParameterCount == argCount);
                         method = m ?? slist[0];
                         return true;
                     }
@@ -304,7 +271,7 @@ namespace Contract.Compiler.StandardLibrary
             string? resolved2 = ResolveModuleName(className);
             if (resolved2 != null && _externalBindings[resolved2].TryGetValue(methodName, out var list) && list.Count > 0)
             {
-                var match = list.FirstOrDefault(m => m.Info.GetParameters().Length == argCount);
+                var match = list.FirstOrDefault(m => m.ParameterCount == argCount);
                 method = match ?? list[0];
                 return true;
             }
@@ -323,7 +290,7 @@ namespace Contract.Compiler.StandardLibrary
             string? resolved = ResolveModuleName(wireName);
             if (resolved != null && _externalBindings[resolved].TryGetValue(methodName, out var list) && list.Count > 0)
             {
-                var match = list.FirstOrDefault(m => m.Info.GetParameters().Length == argCount);
+                var match = list.FirstOrDefault(m => m.ParameterCount == argCount);
                 method = match ?? list[0];
                 return true;
             }
@@ -456,7 +423,7 @@ namespace Contract.Compiler.StandardLibrary
         public bool IsExternalField(string className, string fieldName)
             => TryGetField(className, fieldName, out _);
 
-        public IReadOnlyList<ConstructorInfo> GetExternalAttributeCtors(string attributeName)
+        public IReadOnlyList<ExternalConstructorInfo> GetExternalAttributeCtors(string attributeName)
         {
             if (_externalAttributeCtors.TryGetValue(attributeName, out var list))
                 return list;
@@ -475,7 +442,7 @@ namespace Contract.Compiler.StandardLibrary
                 if (_externalAttributeCtors.TryGetValue(shortBase, out var list4))
                     return list4;
             }
-            return Array.Empty<ConstructorInfo>();
+            return Array.Empty<ExternalConstructorInfo>();
         }
 
         public bool IsExternalAttribute(string name)

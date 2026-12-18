@@ -392,27 +392,24 @@ namespace Contract.Compiler.Expressions
                 }
                 else if (ctx.Check(TokenType.DotDot) && ctx.SuppressRangeDepth == 0)
                 {
+                    // General range expression: a..b, a..=b, optionally `by step`.
+                    // Produces a Range value (prelude contract) — the same node
+                    // the for-in header builds — instead of materializing an
+                    // array of literal bounds.
                     ctx.Advance();
                     int line = ctx.Previous.Line;
                     int column = ctx.Previous.Column;
+                    bool inclusive = ctx.Match(TokenType.Assign);
                     var endExpr = ParseOr(ctx, host);
 
-                    object? sv = expr is LiteralExpression litS ? litS.Value : null;
-                    object? ev = endExpr is LiteralExpression litE ? litE.Value : null;
+                    Expression? stepExpr = null;
+                    if (ctx.Check(TokenType.Identifier) && ctx.Current.Text == "by")
+                    {
+                        ctx.Advance();
+                        stepExpr = ParseOr(ctx, host);
+                    }
 
-                    if (sv != null && ev != null && sv is int startVal && ev is int endVal)
-                    {
-                        var arr = new ArrayLiteralExpression(line, column);
-                        int step = startVal <= endVal ? 1 : -1;
-                        for (int v = startVal; v != endVal + step; v += step)
-                            arr.Elements.Add(new LiteralExpression(v, line, column));
-                        expr = arr;
-                    }
-                    else
-                    {
-                        ctx.AddError("Range bounds must be integer literals (v1)", line, column);
-                        expr = new ArrayLiteralExpression(line, column);
-                    }
+                    expr = new RangeExpression(expr, endExpr, inclusive, stepExpr, line, column);
                 }
                 else
                 {
@@ -725,7 +722,7 @@ namespace Contract.Compiler.Expressions
             ctx.Consume(TokenType.LBrace, "Expected '{' after match scrutinee");
 
             bool armLooping = true;
-            while (armLooping && !ctx.Check(TokenType.RBrace) && !ctx.IsAtEnd())
+            while (armLooping && !ctx.Check(TokenType.RBrace) && !AtMatchArmBoundary(ctx))
             {
                 int startPos = ctx.Cursor;
                 var arm = new MatchArm(ctx.Current.Line, ctx.Current.Column);
@@ -754,12 +751,50 @@ namespace Contract.Compiler.Expressions
                 }
             }
 
-            ctx.Consume(TokenType.RBrace, "Expected '}' after match arms");
+            if (ctx.Check(TokenType.RBrace))
+                ctx.Advance();
+            else
+            {
+                // Missing closing brace: point at the end of the last arm and
+                // leave the next statement's first token unconsumed.
+                var anchor = ctx.Cursor > 0 ? ctx.Previous : ctx.Current;
+                ctx.AddError("Expected '}' after match arms", anchor.Line, anchor.EndColumn);
+            }
 
             if (match.Arms.Count == 0)
                 ctx.AddError("Match must declare at least one arm", line, column);
 
             return match;
+        }
+
+        /// <summary>
+        /// Tokens that cannot begin a match pattern/arm and instead start the
+        /// next statement/declaration — seeing one while the match body is
+        /// still open means its closing <c>}</c> was omitted. Stop the arm loop
+        /// before swallowing the following statement.
+        /// </summary>
+        private static bool AtMatchArmBoundary(ParserContext ctx)
+        {
+            if (ctx.IsAtEnd()) return true;
+            if (ctx.Current.Type is TokenType.Contract or TokenType.Struct or TokenType.Enum
+                or TokenType.Namespace or TokenType.Import or TokenType.Export or TokenType.Extend
+                or TokenType.Type or TokenType.Types
+                or TokenType.Public or TokenType.Private or TokenType.Protected or TokenType.Internal
+                or TokenType.Static or TokenType.Constructor or TokenType.Invariant
+                or TokenType.Var or TokenType.Let or TokenType.Const
+                or TokenType.If or TokenType.While or TokenType.For or TokenType.Switch
+                or TokenType.Return or TokenType.Break or TokenType.Continue or TokenType.Throw or TokenType.Try
+                or TokenType.Case or TokenType.Else or TokenType.Catch or TokenType.Finally
+                or TokenType.RParen or TokenType.RBracket)
+                return true;
+
+            // Contextual `fn Name(` declaration (next contract member).
+            if (ctx.Current.Type == TokenType.Identifier && ctx.Current.Text == "fn"
+                && ctx.Cursor + 2 < ctx.Tokens.Count
+                && ctx.Tokens[ctx.Cursor + 1].Type == TokenType.Identifier
+                && ctx.Tokens[ctx.Cursor + 2].Type == TokenType.LParen)
+                return true;
+            return false;
         }
 
         // ── match patterns ──────────────────────────────────────────────

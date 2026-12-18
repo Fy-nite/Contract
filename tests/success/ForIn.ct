@@ -28,6 +28,23 @@ Contract Loops {
         for (x in arr) { IO.Print(x); }
         IO.Println("");
 
+        // Strings iterate their characters (1-char strings) — both spellings.
+        let word: string = "hi!";
+        for (c in word) { IO.Print(c); }            // hi!
+        IO.Print("|");
+        for (C : word) { IO.Print(C); }             // hi!
+        IO.Println("");
+
+        // Colon foreach over a List and over a Range value.
+        for (name : names) { IO.Print(name); }      // adagrace
+        IO.Print("|");
+        let span: Range = 2..5;
+        for (i : span) { IO.Print(i); }             // 234
+        IO.Println("");
+
+        // Dict single-var form binds KeyValuePair<K, V> elements.
+        for (p in scores) { IO.Println(p.Key + "=" + Convert.ToString(p.Value)); }
+
         // break / continue still work through the desugared loop.
         var total: int = 0;
         for (v in 1..10) {

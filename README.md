@@ -159,6 +159,11 @@ Contract-written stdlib free to replace them.
 
 See [docs/CONTRACT_LANGUAGE.md](docs/CONTRACT_LANGUAGE.md) for the full
 language reference, including the standard library and threading model.
+The language carries a procedural/OOP style and a functional style side by
+side; [docs/STYLE_GUIDE.md](docs/STYLE_GUIDE.md) explains which constructs
+belong to each and how to mix them. Runnable samples live in `examples/`
+(`FunctionalShowcase.ct`, `OOPShowcase.ct`, `DataPipeline.ct`, ...) and the
+tutorials in [docs/tutorials/](docs/tutorials/README.md).
 
 ## Editor support
 
@@ -186,13 +191,20 @@ docs/                      Language reference, spec, design docs
 
 ## Documentation
 
-- [Language Reference](docs/CONTRACT_LANGUAGE.md)
-- [Language Specification](docs/LANGUAGE_SPEC_v1.md)
+- [Language Reference](docs/CONTRACT_LANGUAGE.md) — every construct in the language
+- [Style Guide](docs/STYLE_GUIDE.md) — the procedural and functional styles, how
+  they mix in one file/project, and the rules of thumb ("functional core,
+  procedural shell")
+- [The Contract Programming Book](docs/tutorials/README.md) — beginner-friendly,
+  project-based chapters
+- [Functional standard library](libs/ContractStdlib/README.md) — `Option`,
+  `Result`, `Enumerable`, `List.Map/Filter/Reduce` written in Contract itself
 - [Formal Spec (Typst)](docs/CONTRACT_SPEC.typ)
-- [Design Notes](docs/DESIGN_DELEGATES.md)
 - [Assembly-link](docs/ASSEMBLY_LINK.md) — call .NET types by their CLR name
 - [`ccl bindgen`](docs/BINDGEN.md) — generate binding facades from a .NET assembly
 - [`.coi` packages](docs/COI_FORMAT.md) — bundle modules + bindings for distribution
+- [Historical: v1 prototype spec](docs/LANGUAGE_SPEC_v1.md) — the original C
+  compiler/CIL1 design, kept for reference only
 
 ## Testing
 

@@ -185,20 +185,20 @@ Contract Program {
         IO.Println("");
         IO.Println("=== 6. Range Literals ===");
 
-        // Inclusive integer range (lowers to an array)
+        // Integer range value (end-exclusive, like in for-in headers)
         let nums = 1..5;
-        IO.Println(nums.Length);         // 5
+        IO.Println(nums.Count());        // 4
         IO.Println(nums[0]);             // 1
-        IO.Println(nums[4]);             // 5
+        IO.Println(nums[3]);             // 4
 
         // Descending range
         let rev = 3..1;
         IO.Println(rev[0]);              // 3
-        IO.Println(rev[2]);              // 1
+        IO.Println(rev[1]);              // 2
 
         // Single-element range
-        let one = 7..7;
-        IO.Println(one.Length);          // 1
+        let one = 7..8;
+        IO.Println(one.Count());         // 1
         IO.Println(one[0]);              // 7
 
         IO.Println("");

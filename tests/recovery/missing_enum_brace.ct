@@ -1,0 +1,11 @@
+enum E {
+    A,
+    B,
+// missing enum brace
+Contract T {
+    static fn Main() {
+        var v = 1;
+    }
+}
+
+// EXPECT-ERROR: 3:7

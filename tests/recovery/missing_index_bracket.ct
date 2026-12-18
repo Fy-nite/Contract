@@ -1,0 +1,10 @@
+Contract T {
+    static fn Main() {
+        var xs = [1, 2, 3];
+        var a = xs[0;
+        var b = 2;
+        var c = 3;
+    }
+}
+
+// EXPECT-ERROR: 4:21

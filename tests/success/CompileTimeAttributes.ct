@@ -1,0 +1,81 @@
+import __builtin.std;
+import __builtin.compile;
+
+// User-defined attribute with a compile-time hook. The hook runs in the
+// compiler's embedded VM and can emit Contract source (runtime code) plus
+// diagnostics. Targets include contracts, fields, functions, and parameters.
+<AttributeUsage(Targets: "contract,field,function,parameter", AllowMultiple: true)>
+Contract AutoMember : Attribute {
+    constructor(name: string, value: int) {
+    }
+
+    <CompileTime>
+    static fn OnApply() {
+        var suffix = Compile.ArgString(0);
+        var value = Compile.ArgString(1);
+        var kind = Compile.TargetKind();
+        if (kind == "contract") {
+            Compile.EmitMember("fn get_" + suffix + "() -> int { return " + value + "; }");
+        }
+        if (kind == "field") {
+            Compile.EmitMember("fn field_" + suffix + "() -> int { return " + value + "; }");
+        }
+        if (kind == "parameter") {
+            Compile.Info("parameter hook: " + Compile.TargetName());
+        }
+    }
+}
+
+<AutoMember("contract", 7)>
+Contract Demo {
+    <AutoMember("field", 11)>
+    value: int;
+
+    constructor() {
+        this.value = 1;
+    }
+
+    fn accept(<AutoMember("param", 3)> x: int) -> int {
+        return x;
+    }
+
+    static fn Main() {
+        var d: Demo = new Demo();
+        IO.Println(d.get_contract());
+        IO.Println(d.field_field());
+        IO.Println(d.accept(5));
+        IO.Println(Reflect.FieldAttributes("Demo", "value").Length);
+        IO.Println(Reflect.ParameterAttributes("Demo", "accept", 1).Length);
+    }
+}
+
+// A second contract after an earlier expansion: its hook's edit must still
+// locate the right declaration after lines shifted.
+Contract AddLate : Attribute {
+    <CompileTime>
+    static fn OnApply() {
+        Compile.EmitMember("fn late() -> int { return 99; }");
+    }
+}
+
+<AddLate>
+Contract Later {
+    static fn Main() {
+        var l: Later = new Later();
+        IO.Println(l.late());
+    }
+}
+
+// Struct field attribute target (compile-time hook only emits diagnostics).
+Contract Marked : Attribute {
+    <CompileTime>
+    static fn OnApply() {
+        Compile.Info("marked " + Compile.TargetKind() + " " + Compile.TargetName());
+    }
+}
+
+struct Point {
+    <Marked>
+    x: int;
+    y: int;
+}

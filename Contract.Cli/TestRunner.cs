@@ -1,6 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
+using System.Threading.Tasks;
 using Contract.Compiler.Parsing;
 using Contract.Compiler.Diagnostics;
 using Contract.Compiler.Semantics;
@@ -10,6 +13,9 @@ namespace Contract.Cli
 {
     public class TestRunner
     {
+        private static readonly Regex ExpectedErrorRegex = new(
+            @"//\s*EXPECT-ERROR:\s*(\d+):(\d+)", RegexOptions.Compiled);
+
         public static void RunTests()
         {
             Console.WriteLine("\u001b[1;34mRunning Compiler Test Suite...\u001b[0m\n");
@@ -19,6 +25,7 @@ namespace Contract.Cli
 
             var successTests = Directory.Exists("tests/success") ? Directory.GetFiles("tests/success", "*.ct") : Array.Empty<string>();
             var failureTests = Directory.Exists("tests/failure") ? Directory.GetFiles("tests/failure", "*.ct") : Array.Empty<string>();
+            var recoveryTests = Directory.Exists("tests/recovery") ? Directory.GetFiles("tests/recovery", "*.ct") : Array.Empty<string>();
 
             foreach (var test in successTests)
             {
@@ -32,6 +39,12 @@ namespace Contract.Cli
                 if (RunSingleTest(test, shouldPass: false)) passed++;
             }
 
+            foreach (var test in recoveryTests)
+            {
+                total++;
+                if (RunRecoveryTest(test)) passed++;
+            }
+
             Console.WriteLine($"\n\u001b[1mTest Results: {passed}/{total} passed\u001b[0m");
             
             if (passed < total)
@@ -40,39 +53,90 @@ namespace Contract.Cli
             }
         }
 
+        /// <summary>
+        /// Runs a parser-recovery expectation test: the file carries one or more
+        /// <c>// EXPECT-ERROR: line:column</c> markers and must produce exactly
+        /// those error diagnostics — no missing cascades and no extra noise.
+        /// A compile timeout also fails the test (protects against parser hangs).
+        /// </summary>
+        private static bool RunRecoveryTest(string path)
+        {
+            string source = File.ReadAllText(path);
+            var expected = new List<(int Line, int Column)>();
+            foreach (Match m in ExpectedErrorRegex.Matches(source))
+            {
+                expected.Add((int.Parse(m.Groups[1].Value), int.Parse(m.Groups[2].Value)));
+            }
+
+            DiagnosticBag? diagnostics = null;
+            string? failureReason = null;
+            try
+            {
+                var task = Task.Run(() => Contract.Compiler.ProjectCompiler.CompileFile(path,
+                    new Contract.Compiler.ProjectCompileOptions { GenerateCode = false }).Diagnostics);
+                if (!task.Wait(TimeSpan.FromSeconds(15)))
+                {
+                    failureReason = "compilation timed out (parser hang?)";
+                }
+                else
+                {
+                    diagnostics = task.Result;
+                }
+            }
+            catch (AggregateException ex)
+            {
+                failureReason = $"compiler threw: {ex.InnerException?.Message ?? ex.Message}";
+            }
+            catch (Exception ex)
+            {
+                failureReason = $"compiler threw: {ex.Message}";
+            }
+
+            if (diagnostics != null)
+                diagnostics.SourceCode = source;
+
+            bool success = false;
+            var actual = new List<(int Line, int Column)>();
+            if (failureReason == null && diagnostics != null)
+            {
+                actual = diagnostics.Diagnostics
+                    .Where(d => d.Severity == DiagnosticSeverity.Error)
+                    .Select(d => (d.Line, d.Column))
+                    .OrderBy(x => x.Line).ThenBy(x => x.Column)
+                    .ToList();
+                var want = expected.OrderBy(x => x.Line).ThenBy(x => x.Column).ToList();
+                success = actual.Count == want.Count && actual.SequenceEqual(want);
+                if (!success)
+                {
+                    string fmt(IEnumerable<(int Line, int Column)> xs)
+                        => string.Join(", ", xs.Select(x => $"{x.Line}:{x.Column}"));
+                    failureReason = $"expected errors [{fmt(want)}] but got [{fmt(actual)}]";
+                }
+            }
+
+            string status = success ? "\u001b[32m[PASS]\u001b[0m" : "\u001b[31m[FAIL]\u001b[0m";
+            Console.WriteLine($"{status} {path} (Expect {expected.Count} error(s) at exact locations)");
+            if (!success)
+            {
+                Console.WriteLine($"\u001b[33m{failureReason}\u001b[0m");
+                if (diagnostics != null && actual.Count > 0)
+                    diagnostics.ReportToConsole();
+            }
+            return success;
+        }
+
         private static bool RunSingleTest(string path, bool shouldPass)
         {
-            var diagnostics = new DiagnosticBag();
+            DiagnosticBag diagnostics = new();
             string? source = null;
 
             try
             {
-                // Full pipeline: lex → parse → analyze → codegen, through the
-                // CompilerDriver so file imports (`import "other.ct";`) resolve
-                // relative to the test file — mirroring the real CLI.
-                var driver = new Contract.Compiler.CompilerDriver(diagnostics);
-                var program = driver.Compile(path);
-                var symbolTable = new SymbolTable();
-                // Builtins live under the reserved __builtin root.
-                StdlibCatalog.RegisterInto(symbolTable);
-                if (!diagnostics.HasErrors)
-                {
-                    // Assembly-link: honor <AssemblyRef(...)> like the real CLI.
-                    // Reserved names = bound modules, which linked CLR types
-                    // must not shadow.
-                    Contract.Compiler.ClrReferenceLoader.LinkFromProgram(
-                        program, path, null, diagnostics, symbolTable.GetBoundClasses());
-                }
-                if (!diagnostics.HasErrors)
-                {
-                    var analyzer = new SemanticAnalyzer(symbolTable, diagnostics, path);
-                    analyzer.Analyze(program);
-                }
-                if (!diagnostics.HasErrors)
-                {
-                    var codeGenerator = new Contract.Compiler.CodeGen.IRCodeGenerator(diagnostics);
-                    codeGenerator.Generate(program);
-                }
+                // Full pipeline through the shared ProjectCompiler path:
+                // lex → parse → imports → assembly-link → analyze → codegen.
+                var result = Contract.Compiler.ProjectCompiler.CompileFile(path,
+                    new Contract.Compiler.ProjectCompileOptions { GenerateCode = true });
+                diagnostics = result.Diagnostics;
                 source = File.ReadAllText(path);
             }
             catch (Exception ex)

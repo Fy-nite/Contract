@@ -1,0 +1,12 @@
+Contract T {
+    static fn Main() {
+        try {
+            var b = 2;
+        catch (string e) {
+            var c = 3;
+        }
+        var d = 4;
+    }
+}
+
+// EXPECT-ERROR: 4:23

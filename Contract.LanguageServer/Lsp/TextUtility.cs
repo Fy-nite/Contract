@@ -84,9 +84,9 @@ public static class TextUtility
         if (token != null)
             return TokenRange(token);
 
-        string lineText = GetLine(source, d.Line);
-        int end = Math.Min(lineText.Length, column + 1);
-        return new Range(new Position(line, column), new Position(line, end));
+        int endLine = Math.Max(line, d.EndLine - 1);
+        int endColumn = Math.Max(column + 1, d.EndColumn - 1);
+        return new Range(new Position(line, column), new Position(endLine, endColumn));
     }
 
     public static string GetLine(string source, int oneBasedLine)

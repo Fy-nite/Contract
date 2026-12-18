@@ -366,6 +366,7 @@ public static class StaticLinker
             OperandString s   => new OperandString(RemapIdx(s.StringIndex, remap)),
             OperandFieldRef f => new OperandFieldRef(RemapIdx(f.StringIndex, remap)),
             OperandTypeRef t  => new OperandTypeRef(RemapIdx(t.StringIndex, remap)),
+            OperandMethodRef mr => new OperandMethodRef(RemapIdx(mr.StringIndex, remap)),
             OperandNativeCall nc => new OperandNativeCall(RemapIdx(nc.StringIndex, remap), nc.ParamCount),
             ConditionOperand c => RemapCondition(c, remap),
             ExceptionHandlerOperand e => RemapExceptionHandler(e, remap),
@@ -463,12 +464,20 @@ public static class StaticLinker
                     foreach (var ai in a.ArgIndices)
                         referenced.Add(ai);
                 }
-                // Note: instruction operands are encoded in RawInstructionData
-                // as raw bytes. We can't easily scan them without decoding.
-                // The inlined methods already have correct indices from the
-                // remap tables, and the output's own methods are unchanged.
-                // So we skip instruction scanning for compaction — unused
-                // strings from source pools will remain but won't cause harm.
+                // Instruction operands carry pool indices too (native/method
+                // references, ldloc-by-name, ...). Strings referenced ONLY from
+                // instructions (e.g. "V12.Core.Element..ctor") appear in no
+                // record, so without this scan compaction would drop them and
+                // every such call would read whatever string lands on its old
+                // index. Collect them here; the operands are remapped below.
+                foreach (var instr in m.Instructions)
+                    CollectOperandStrings(instr.Operand, referenced);
+                if (m.RawInstructionData.Length > 0 && m.Instructions.Count == 0)
+                {
+                    var decoded = ORBTReader.DecodeRawBytecode(m.RawInstructionData, module.StringPool);
+                    foreach (var instr in decoded)
+                        CollectOperandStrings(instr.Operand, referenced);
+                }
             }
             foreach (var a in t.Attributes)
             {
@@ -568,7 +577,62 @@ public static class StaticLinker
             };
         }
 
+        // Remap instruction operands into the compacted pool. The writer
+        // serializes RawInstructionData verbatim, so skipping this left every
+        // native/method call and ldloc-by-name pointing at an unrelated
+        // string in the compacted pool (`call '='` corruption).
+        var oldPool = module.StringPool;
+        foreach (var t in module.Types)
+        {
+            foreach (var m in t.Methods)
+            {
+                for (int i = 0; i < m.Instructions.Count; i++)
+                {
+                    var instr = m.Instructions[i];
+                    m.Instructions[i] = instr with { Operand = RemapOperand(instr.Operand, oldToNew) };
+                }
+
+                if (m.RawInstructionData.Length > 0)
+                {
+                    var decoded = ORBTReader.DecodeRawBytecode(m.RawInstructionData, oldPool);
+                    for (int i = 0; i < decoded.Count; i++)
+                    {
+                        var instr = decoded[i];
+                        decoded[i] = instr with { Operand = RemapOperand(instr.Operand, oldToNew) };
+                    }
+                    m.RawInstructionData = EncodeInstructions(decoded);
+                }
+            }
+        }
+
         module.StringPool = newPool;
+    }
+
+    /// <summary>Collects every string-pool index an instruction operand references.</summary>
+    private static void CollectOperandStrings(Operand operand, HashSet<ushort> referenced)
+    {
+        switch (operand)
+        {
+            case OperandString s:
+                referenced.Add(s.StringIndex);
+                break;
+            case OperandFieldRef f:
+                referenced.Add(f.StringIndex);
+                break;
+            case OperandTypeRef t:
+                referenced.Add(t.StringIndex);
+                break;
+            case OperandMethodRef mr:
+                referenced.Add(mr.StringIndex);
+                break;
+            case OperandNativeCall nc:
+                referenced.Add(nc.StringIndex);
+                break;
+            case ExceptionHandlerOperand e:
+                foreach (var c in e.CatchRecords)
+                    referenced.Add(c.TypeIndex);
+                break;
+        }
     }
 
     private static ushort RemapC(ushort idx, Dictionary<ushort, ushort> map)

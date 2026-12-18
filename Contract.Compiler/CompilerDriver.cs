@@ -8,22 +8,71 @@ using Contract.Compiler.Diagnostics;
 
 namespace Contract.Compiler
 {
+    /// <summary>Per-file artifacts collected while loading a compilation: source text,
+    /// tokens and the file's own parsed AST (before merging into the program).</summary>
+    public class ParsedSourceFile
+    {
+        public required string Path { get; init; }
+        public required string Source { get; init; }
+        public required List<Token> Tokens { get; init; }
+        public required Program Program { get; init; }
+    }
+
     public class CompilerDriver
     {
         private readonly DiagnosticBag _diagnostics;
-        private readonly HashSet<string> _loadedFiles = new();
+        // Windows paths are case-insensitive: project Main ("scripts/main.ct")
+        // and the glob result ("scripts/Main.ct") name the same file. Without
+        // a case-insensitive set the same source is parsed twice.
+        private readonly HashSet<string> _loadedFiles = new(
+            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        private readonly Dictionary<string, ParsedSourceFile> _files = new(
+            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        private readonly List<string> _extraSearchRoots = new();
         private readonly Func<string, string?>? _sourceProvider;
+        private readonly Func<string, IReadOnlyList<int>?>? _lineMapProvider;
+        private readonly Func<string, string?>? _diagnosticSourceProvider;
+        private readonly IReadOnlyDictionary<string, ParsedSourceFile>? _reuseFiles;
+        private readonly HashSet<string> _reusedSourceFileKeys = new(
+            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        private readonly HashSet<string> _sourceFileKeys = new(
+            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         private string? _mainFileDir;
+        /// <summary>Normalized keys of source files (not compiled references) loaded.</summary>
+        public IReadOnlySet<string> SourceFileKeys => _sourceFileKeys;
+        /// <summary>Normalized keys of source files whose parsed AST was reused
+        /// from a previous compilation (unchanged content).</summary>
+        public IReadOnlySet<string> ReusedSourceFileKeys => _reusedSourceFileKeys;
+
+        /// <summary>Per-file parsed artifacts collected by this driver, keyed by normalized path.</summary>
+        public IReadOnlyDictionary<string, ParsedSourceFile> Files => _files;
 
         /// <summary>
         /// When <paramref name="sourceProvider"/> is set, it is consulted (with the absolute file path)
         /// before reading from disk. Return null to fall back to disk. This lets embedders (e.g. a
         /// language server) compile documents that only exist in memory.
+        /// <paramref name="reuseFiles"/> optionally supplies previously parsed files; a file is
+        /// reused only when its source text is byte-for-byte identical.
         /// </summary>
-        public CompilerDriver(DiagnosticBag diagnostics, Func<string, string?>? sourceProvider = null)
+        public CompilerDriver(DiagnosticBag diagnostics, Func<string, string?>? sourceProvider = null,
+            IEnumerable<string>? extraSearchRoots = null,
+            IReadOnlyDictionary<string, ParsedSourceFile>? reuseFiles = null,
+            Func<string, IReadOnlyList<int>?>? lineMapProvider = null,
+            Func<string, string?>? diagnosticSourceProvider = null)
         {
             _diagnostics = diagnostics;
             _sourceProvider = sourceProvider;
+            _lineMapProvider = lineMapProvider;
+            _diagnosticSourceProvider = diagnosticSourceProvider;
+            _reuseFiles = reuseFiles;
+            if (extraSearchRoots != null)
+            {
+                foreach (var root in extraSearchRoots)
+                {
+                    if (!string.IsNullOrWhiteSpace(root) && !_extraSearchRoots.Contains(root, StringComparer.OrdinalIgnoreCase))
+                        _extraSearchRoots.Add(root);
+                }
+            }
         }
 
         public Program Compile(string mainFilePath)
@@ -120,6 +169,8 @@ namespace Contract.Compiler
                 }
             }
             yield return Environment.CurrentDirectory;
+            foreach (var root in _extraSearchRoots)
+                yield return root;
         }
 
         private void LoadFile(string filePath, Program fullProgram)
@@ -142,11 +193,37 @@ namespace Contract.Compiler
 
             try
             {
-                var lexer = new Lexer(source, _diagnostics, absolutePath);
-                var tokens = lexer.Tokenize().ToList();
+                _diagnostics.SetSource(absolutePath, _diagnosticSourceProvider?.Invoke(absolutePath) ?? source);
+                string sourceKey = ProjectCompiler.PathKey(absolutePath);
+                _sourceFileKeys.Add(sourceKey);
 
-                var parser = new Parser(tokens, _diagnostics, absolutePath);
-                var program = parser.Parse();
+                ParsedSourceFile parsed;
+                if (_reuseFiles != null
+                    && _reuseFiles.TryGetValue(sourceKey, out var cached)
+                    && string.Equals(cached.Source, source, StringComparison.Ordinal))
+                {
+                    parsed = cached;
+                    _reusedSourceFileKeys.Add(sourceKey);
+                }
+                else
+                {
+                    var lexer = new Lexer(source, _diagnostics, absolutePath);
+                    var tokens = lexer.Tokenize().ToList();
+
+                    var parser = new Parser(tokens, _diagnostics, absolutePath);
+                    var parsedProgram = parser.Parse();
+
+                    parsed = new ParsedSourceFile
+                    {
+                        Path = absolutePath,
+                        Source = source,
+                        Tokens = tokens,
+                        Program = parsedProgram,
+                    };
+                }
+
+                _files[absolutePath] = parsed;
+                var program = parsed.Program;
 
                 // Merge into full program
                 foreach (var contract in program.Contracts)
@@ -225,13 +302,51 @@ namespace Contract.Compiler
 
             try
             {
-                var module = CompiledReferenceLoader.ParseModule(absolutePath);
+                var module = ParseModuleCached(absolutePath);
+                var fileProgram = new Program(1, 1);
+                fileProgram.ExternalModules.Add(module);
+                _files[absolutePath] = new ParsedSourceFile
+                {
+                    Path = absolutePath,
+                    Source = "",
+                    Tokens = new List<Token>(),
+                    Program = fileProgram,
+                };
                 CompiledReferenceLoader.Synthesize(module, fullProgram);
             }
             catch (Exception ex)
             {
                 _diagnostics.AddError($"Error loading module {filePath}: {ex.Message}", 0, 0);
             }
+        }
+
+        // Parsed compiled modules (.orbt/.oil/.oir) are immutable and shared
+        // read-only downstream, so cache them by (path, mtime, length) across
+        // compilations — re-deserializing every imported facade on each compile
+        // used to dominate LSP latency.
+        private static readonly Dictionary<string, (long Ticks, long Length, ObjektRT.Core.AST.ModuleNode Module)> _moduleCache = new(
+            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        private static readonly object _moduleCacheGate = new();
+
+        private static ObjektRT.Core.AST.ModuleNode ParseModuleCached(string normalizedPath)
+        {
+            var info = new FileInfo(normalizedPath);
+            long ticks = info.LastWriteTimeUtc.Ticks;
+            long length = info.Length;
+            lock (_moduleCacheGate)
+            {
+                if (_moduleCache.TryGetValue(normalizedPath, out var hit)
+                    && hit.Ticks == ticks && hit.Length == length)
+                    return hit.Module;
+            }
+
+            var module = CompiledReferenceLoader.ParseModule(normalizedPath);
+            lock (_moduleCacheGate)
+            {
+                if (_moduleCache.Count > 512) _moduleCache.Clear();
+                _moduleCache[normalizedPath] = (ticks, length, module);
+            }
+            return module;
         }
     }
 }

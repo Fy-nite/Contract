@@ -17,6 +17,8 @@ public sealed class ContractDapLoader : IDapProgramLoader
 {
     public Task<DapProgram> LoadAsync(string program, ObjectRT.Dap.DapOutputHandler? output, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
+
         string? ir;
         DiagnosticBag diags;
         try
@@ -36,6 +38,7 @@ public sealed class ContractDapLoader : IDapProgramLoader
             throw new DapLoadException(sb.Length > 0 ? sb.ToString() : "Compilation failed");
         }
 
+        ct.ThrowIfCancellationRequested();
         var orbtModule = OilFileReader.ParseString(ir);
         var compiled = VmCompiler.Compile(orbtModule);
         if (compiled.IsError)

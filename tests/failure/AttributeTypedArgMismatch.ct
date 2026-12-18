@@ -1,0 +1,13 @@
+import __builtin.compile;
+
+// Typed attribute arguments are checked against the constructor signature.
+Contract Sized : Attribute {
+    constructor(count: int) {
+    }
+}
+
+<Sized("not-an-int")>
+Contract Bad {
+    static fn Main() {
+    }
+}

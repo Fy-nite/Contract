@@ -1,0 +1,12 @@
+import __builtin.std;
+Contract T {
+    static fn Main() {
+        var x = 1;
+        IO.Println(x);
+
+    static fn Other() {
+        IO.Println("c");
+    }
+}
+
+// EXPECT-ERROR: 5:23

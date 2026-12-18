@@ -1,0 +1,11 @@
+Contract S {
+    x: int;
+    y: string;
+// missing struct brace
+Contract T {
+    static fn Main() {
+        var v = 1;
+    }
+}
+
+// EXPECT-ERROR: 3:15

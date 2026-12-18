@@ -115,10 +115,7 @@ public class LspServer
                 _compiler.AddPackageSearchRoot(root);
 
             foreach (var bindingPath in Contract.Compiler.CoiResolver.InstalledBindingAssemblies(projectRoot))
-            {
-                var assembly = System.Reflection.Assembly.LoadFrom(bindingPath);
-                RegisterBindingAssembly(assembly);
-            }
+                _compiler.AddBindingAssemblyPath(bindingPath);
         }
         catch (Exception)
         {
@@ -186,6 +183,8 @@ public class LspServer
             _lastPackageScanUtc = newest;
             _projectRoot = candidate;
             RegisterProjectPackages(candidate);
+            _compiler.SetProjectRoot(candidate);
+            _compiler.InvalidateCache();
         }
         catch (Exception)
         {
@@ -600,6 +599,7 @@ public class LspServer
                 _ => LspSeverity.Information,
             },
             Source = "contract",
+            Code = d.Code,
             Message = d.Message,
         };
 

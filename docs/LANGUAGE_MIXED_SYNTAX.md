@@ -1,5 +1,11 @@
 # Contract — Mixed OOP + Functional Syntax Design
 
+> **Historical design note.** The rationale still applies, but some sample
+> syntax below is dated (for example `IO.println` and `String.toUpper` are now
+> `IO.Println` and `String.ToUpper`). For the current two-style language see
+> [STYLE_GUIDE.md](STYLE_GUIDE.md) and
+> [CONTRACT_LANGUAGE.md](CONTRACT_LANGUAGE.md).
+
 Goal
 ----
 Allow Contract source files to mix C#-like OOP declarations (Contracts, `fn` methods, fields) and F#-style functional expressions and declarations in the same file. Provide clear rules for parsing and semantics so both styles interoperate naturally.

@@ -1,0 +1,13 @@
+import __builtin.std;
+import "compiled_attr_lib.orbt";
+
+// An attribute contract compiled into a separate .orbt module must survive
+// into consumers with its target rule, constructor metadata, and hook.
+<CompiledTag("from-compiled", 42)>
+Contract Demo {
+    static fn Main() {
+        var d: Demo = new Demo();
+        IO.Println(d.compiled_label());
+        IO.Println(d.compiled_value());
+    }
+}

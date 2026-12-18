@@ -1,9 +1,13 @@
 import __builtin.std;
 
-// Attributes cannot be applied to fields yet (the wire format has no field
-// attribute slot).
+// <AttributeUsage(Targets: ...)> restricts where an attribute may be applied.
+<AttributeUsage(Targets: "contract")>
+Contract ContractOnly : Attribute {
+}
+
+<ContractOnly>
 Contract Program {
-    <Deprecated("why")>
+    <ContractOnly>
     x: int;
 
     static fn Main() {

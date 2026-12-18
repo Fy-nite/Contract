@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using Contract.Compiler;
 using Contract.Compiler.AST;
 using Contract.Compiler.Diagnostics;
 using Contract.Compiler.Parsing;
@@ -50,6 +51,7 @@ public class CompilationService
 {
     private readonly DocumentStore _store;
     private readonly List<System.Reflection.Assembly> _extraBindings = new();
+    private readonly List<string> _bindingPaths = new();
     private string? _projectRoot;  // Project root for namespace import resolution
 
     /// <summary>Extra search roots (installed <c>.coi</c> package dirs) that
@@ -61,10 +63,69 @@ public class CompilationService
         _store = store;
     }
 
+    /// <summary>Last successful/failed project compile keyed by project root (or
+    /// standalone file path) for incremental reuse of parsed ASTs/analysis.</summary>
+    private readonly Dictionary<string, ProjectCompileResult> _lastCompiled =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Drops cached incremental state (e.g. after installing/removing packages).</summary>
+    public void InvalidateCache() => _lastCompiled.Clear();
+
     /// <summary>Sets the project root directory for namespace import resolution.</summary>
     public void SetProjectRoot(string projectRoot)
     {
         _projectRoot = projectRoot;
+        PrepareProject(projectRoot);
+    }
+
+    /// <summary>Project roots whose <c>.coi</c> packages/bindings are already registered.</summary>
+    private readonly HashSet<string> _preparedProjects = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Ensures the project's installed <c>.coi</c> packages (namespace →
+    /// module maps and <c>[ClassBinding]</c> assemblies) are registered —
+    /// the same environment the CLI sets up before compiling. Idempotent.
+    /// </summary>
+    private void PrepareProject(string projectRoot)
+    {
+        string rootKey = Path.GetFullPath(projectRoot);
+        if (!_preparedProjects.Add(rootKey)) return;
+
+        try
+        {
+            foreach (var root in CoiResolver.RegisterPackages(rootKey))
+                AddPackageSearchRoot(root);
+
+            foreach (var bindingPath in CoiResolver.InstalledBindingAssemblies(rootKey))
+                AddBindingAssemblyPath(bindingPath);
+        }
+        catch { /* a malformed package tree must not break compilation */ }
+    }
+
+    /// <summary>Registers a binding assembly file path for metadata-only
+    /// compile-time inspection (the file is never loaded/pinned in the LSP).</summary>
+    public void AddBindingAssemblyPath(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return;
+        string full;
+        try { full = Path.GetFullPath(path); } catch { return; }
+        if (!File.Exists(full)) return;
+        if (!_bindingPaths.Contains(full, StringComparer.OrdinalIgnoreCase))
+            _bindingPaths.Add(full);
+    }
+
+    /// <summary>Walks up from a directory to the nearest <c>contract.ctproj</c>.</summary>
+    private static string? FindProjectRoot(string? startDir)
+    {
+        if (string.IsNullOrEmpty(startDir)) return null;
+        var dir = new DirectoryInfo(startDir);
+        while (dir != null)
+        {
+            if (File.Exists(Path.Combine(dir.FullName, ContractProject.FileName)))
+                return dir.FullName;
+            dir = dir.Parent;
+        }
+        return null;
     }
 
     public void AddPackageSearchRoot(string root)
@@ -75,27 +136,143 @@ public class CompilationService
     /// <summary>Registers a custom host binding assembly so its
     /// <c>[ClassBinding]</c> modules resolve in editor diagnostics.</summary>
     public void RegisterBindingAssembly(System.Reflection.Assembly assembly)
-        => _extraBindings.Add(assembly);
+    {
+        string? location = string.IsNullOrEmpty(assembly.Location) ? null : Path.GetFullPath(assembly.Location);
+        if (location != null && _extraBindings.Any(a =>
+                string.Equals(a.Location, location, StringComparison.OrdinalIgnoreCase)))
+            return;
+        _extraBindings.Add(assembly);
+    }
 
     public CompilationResult Compile(Document doc)
     {
+        // One project compilation path shared with `ccl build`: the nearest
+        // contract.ctproj decides sources, assembly-link and package bindings.
+        string? projectRoot = doc.Path != null
+            ? FindProjectRoot(Path.GetDirectoryName(doc.Path))
+            : null;
+        projectRoot ??= _projectRoot;
+
+        ContractProject? project = null;
+        if (projectRoot != null)
+        {
+            PrepareProject(projectRoot);
+            try { project = ContractProject.Load(projectRoot); }
+            catch (FormatException) { project = null; }
+        }
+
+        if (doc.Path != null)
+        {
+            var options = new ProjectCompileOptions
+            {
+                SourceProvider = path => _store.GetSourceByPath(path),
+                ExtraBindingAssemblies = _extraBindings,
+                ExtraBindingAssemblyPaths = _bindingPaths,
+                RegisterPackages = false,      // PrepareProject already did this
+                LoadBindingAssemblies = false,
+                ExtraImportRoots = PackageSearchRoots,
+                AnalyzeWithErrors = true,       // keep symbols while typing
+            };
+
+            ProjectCompileResult compiled;
+            string cacheKey = project != null
+                ? "project:" + ProjectCompiler.PathKey(project.RootPath!)
+                : "file:" + ProjectCompiler.PathKey(doc.Path);
+            ProjectCompileResult? previous = _lastCompiled.TryGetValue(cacheKey, out var cachedResult)
+                ? cachedResult
+                : null;
+
+            if (project != null)
+            {
+                compiled = ProjectCompiler.Compile(project, new ProjectCompileOptions
+                {
+                    SourceProvider = options.SourceProvider,
+                    ExtraBindingAssemblies = options.ExtraBindingAssemblies,
+                    ExtraBindingAssemblyPaths = options.ExtraBindingAssemblyPaths,
+                    RegisterPackages = false,
+                    LoadBindingAssemblies = false,
+                    ExtraImportRoots = options.ExtraImportRoots,
+                    AnalyzeWithErrors = true,
+                    ExtraSourceFiles = new[] { doc.Path },
+                    AnalysisMainFile = project.MainPath != null && File.Exists(project.MainPath)
+                        ? project.MainPath
+                        : doc.Path,
+                    PreviousResult = previous,
+                });
+            }
+            else
+            {
+                options = new ProjectCompileOptions
+                {
+                    SourceProvider = options.SourceProvider,
+                    ExtraBindingAssemblies = options.ExtraBindingAssemblies,
+                    ExtraBindingAssemblyPaths = options.ExtraBindingAssemblyPaths,
+                    RegisterPackages = false,
+                    LoadBindingAssemblies = false,
+                    ExtraImportRoots = options.ExtraImportRoots,
+                    AnalyzeWithErrors = true,
+                    PreviousResult = previous,
+                };
+                compiled = ProjectCompiler.CompileFile(doc.Path, options);
+            }
+            _lastCompiled[cacheKey] = compiled;
+
+            var files = new Dictionary<string, ParsedFile>(StringComparer.Ordinal);
+            foreach (var (key, file) in compiled.Files)
+            {
+                string sourceForEditor = file.Source;
+                var tokensForEditor = file.Tokens;
+                if (compiled.OriginalSources.TryGetValue(file.Path, out var originalSource)
+                    && !string.Equals(originalSource, file.Source, StringComparison.Ordinal))
+                {
+                    // Compile-time attribute hooks expanded the source; the editor
+                    // still shows the original text, so index/highlight against it.
+                    sourceForEditor = originalSource;
+                    var discard = new DiagnosticBag();
+                    tokensForEditor = new Lexer(originalSource, discard, file.Path).Tokenize().ToList();
+                }
+                files[key] = new ParsedFile
+                {
+                    Path = file.Path,
+                    Source = sourceForEditor,
+                    Tokens = tokensForEditor,
+                    Program = file.Program,
+                };
+            }
+
+            var mainKey = TextUtility.NormalizePath(doc.Path);
+            var mainFile = files.GetValueOrDefault(mainKey);
+
+            return new CompilationResult
+            {
+                MainUri = doc.Uri,
+                MainTokens = mainFile?.Tokens ?? new List<Token>(),
+                Program = compiled.Program,
+                Files = files,
+                Diagnostics = compiled.Diagnostics,
+                SymbolTable = compiled.SymbolTable,
+                Version = doc.Version,
+                MainFile = mainFile,
+            };
+        }
+
+        // Untitled document: parse standalone in memory (no import resolution).
         var diagnostics = new DiagnosticBag { SourceCode = doc.Text };
         var symbolTable = new SymbolTable();
-        // Builtins live under the reserved __builtin root (import or
-        // fully qualify); Reflect is registered there too.
         StdlibCatalog.RegisterInto(symbolTable);
-        // Custom host bindings the client registered (Crituque's Ui/Host/Window).
-        // These stay globally addressable — they are user-provided hosts.
         foreach (var asm in _extraBindings)
             symbolTable.RegisterAssembly(asm);
+        using var metadata = new MetadataAssemblySession(_bindingPaths);
+        foreach (var path in _bindingPaths)
+        {
+            var bindingAsm = metadata.LoadFromPath(path);
+            if (bindingAsm != null) symbolTable.RegisterAssembly(bindingAsm);
+        }
 
         var loader = new ProgramLoader(_store, diagnostics);
-        if (_projectRoot != null)
-            loader.SetProjectRoot(_projectRoot);
-        var files = loader.Load(doc);
-
+        var untitledFiles = loader.Load(doc);
         var merged = new Program(1, 1);
-        foreach (var file in files.Values)
+        foreach (var file in untitledFiles.Values)
         {
             merged.Contracts.AddRange(file.Program.Contracts);
             merged.Structs.AddRange(file.Program.Structs);
@@ -104,96 +281,37 @@ public class CompilationService
             merged.Imports.AddRange(file.Program.Imports);
             merged.NamespaceImports.AddRange(file.Program.NamespaceImports);
         }
-
-        // Compiled references (.orbt/.oil/.oir) synthesize declarations + retain
-        // their module bodies for linking; dedup happens in Synthesize by name.
-        foreach (var extModule in files.Values.SelectMany(f => f.Program.ExternalModules))
+        foreach (var extModule in untitledFiles.Values.SelectMany(f => f.Program.ExternalModules))
             Contract.Compiler.CompiledReferenceLoader.Synthesize(extModule, merged);
 
-        var analyzer = new SemanticAnalyzer(symbolTable, diagnostics, doc.Path);
+        var analyzer = new SemanticAnalyzer(symbolTable, diagnostics, null, isExecutable: true, metadata);
         analyzer.Analyze(merged);
 
-        var mainKey = doc.Path != null ? TextUtility.NormalizePath(doc.Path) : doc.Uri;
-        var mainFile = files.GetValueOrDefault(mainKey);
-
+        var mainUntitled = untitledFiles.GetValueOrDefault(doc.Uri);
         return new CompilationResult
         {
             MainUri = doc.Uri,
-            MainTokens = mainFile?.Tokens ?? new List<Token>(),
+            MainTokens = mainUntitled?.Tokens ?? new List<Token>(),
             Program = merged,
-            Files = files,
+            Files = untitledFiles,
             Diagnostics = diagnostics,
             SymbolTable = symbolTable,
             Version = doc.Version,
-            MainFile = mainFile,
+            MainFile = mainUntitled,
         };
     }
 
     /// <summary>
-    /// Incremental compile: re-parse only the changed document and merge with
-    /// cached results from previous compilations. Returns the new CompilationResult
-    /// or the cached one if nothing changed.
+    /// Incremental compile: returns the cached result when the document
+    /// hasn't changed; otherwise recompiles. Compilation is project-scoped
+    /// (like `ccl build`), so a change can affect any file in the project and
+    /// the old per-file merge is no longer valid.
     /// </summary>
     public CompilationResult CompileIncremental(Document doc, CompilationResult? cached)
     {
-        // If version hasn't changed, return cached result
-        if (cached != null && cached.Version == doc.Version)
+        if (cached != null && cached.Version == doc.Version && cached.MainUri == doc.Uri)
             return cached;
-
-        // If no cached result, do full compile
-        if (cached == null)
-            return Compile(doc);
-
-        // Incremental path: re-parse only the changed document
-        var diagnostics = new DiagnosticBag { SourceCode = doc.Text };
-        var symbolTable = new SymbolTable();
-        StdlibCatalog.RegisterInto(symbolTable);
-        foreach (var asm in _extraBindings)
-            symbolTable.RegisterAssembly(asm);
-
-        // Load the changed document
-        var loader = new ProgramLoader(_store, diagnostics);
-        if (_projectRoot != null)
-            loader.SetProjectRoot(_projectRoot);
-        var newFiles = loader.Load(doc);
-
-        // Merge: use new files for changed doc, cached files for others
-        var mergedFiles = new Dictionary<string, ParsedFile>(cached.Files);
-        string mainKey = doc.Path != null ? TextUtility.NormalizePath(doc.Path) : doc.Uri;
-        if (newFiles.TryGetValue(mainKey, out var newMainFile))
-            mergedFiles[mainKey] = newMainFile;
-
-        // Merge programs: start with cached, replace changed doc's contributions
-        var merged = new Program(cached.Program.Line, cached.Program.Column);
-        foreach (var (key, file) in mergedFiles)
-        {
-            merged.Contracts.AddRange(file.Program.Contracts);
-            merged.Structs.AddRange(file.Program.Structs);
-            merged.Enums.AddRange(file.Program.Enums);
-            merged.Functions.AddRange(file.Program.Functions);
-            merged.Imports.AddRange(file.Program.Imports);
-            merged.NamespaceImports.AddRange(file.Program.NamespaceImports);
-        }
-
-        // Re-synthesize external modules (dedup handles duplicates)
-        foreach (var extModule in mergedFiles.Values.SelectMany(f => f.Program.ExternalModules))
-            Contract.Compiler.CompiledReferenceLoader.Synthesize(extModule, merged);
-
-        // Re-analyze (this is the expensive part, but we can't skip it)
-        var analyzer = new SemanticAnalyzer(symbolTable, diagnostics, doc.Path);
-        analyzer.Analyze(merged);
-
-        return new CompilationResult
-        {
-            MainUri = doc.Uri,
-            MainTokens = mergedFiles.TryGetValue(mainKey, out var mf) ? mf.Tokens : new List<Token>(),
-            Program = merged,
-            Files = mergedFiles,
-            Diagnostics = diagnostics,
-            SymbolTable = symbolTable,
-            Version = doc.Version,
-            MainFile = mergedFiles.GetValueOrDefault(mainKey),
-        };
+        return Compile(doc);
     }
 }
 
@@ -256,11 +374,27 @@ public class ProgramLoader
         _projectRoot = projectRoot;
     }
 
-    public Dictionary<string, ParsedFile> Load(Document main)
+    /// <summary>
+    /// Loads the document and all files in scope. When
+    /// <paramref name="projectSourceFiles"/> is supplied (a project build),
+    /// every project source is loaded too — matching <c>ccl build</c>, where
+    /// the compiler sees the whole project rather than just the open file's
+    /// import graph. Open buffers in the document store win over disk for any
+    /// path, so unsaved edits in sibling files are honored.
+    /// </summary>
+    public Dictionary<string, ParsedFile> Load(Document main, IEnumerable<string>? projectSourceFiles = null)
     {
         _mainPath = main.Path;
         if (main.Path != null)
         {
+            if (projectSourceFiles != null)
+            {
+                foreach (var projectFile in projectSourceFiles)
+                {
+                    string abs = Contract.Compiler.ImportResolver.NormalizeAbsolutePath(projectFile);
+                    LoadPath(abs, null);
+                }
+            }
             LoadPath(main.Path, main.Text); // main doc always comes from memory
         }
         else
@@ -365,6 +499,7 @@ public class ProgramLoader
 
     private ParsedFile ParseFile(string path, string source, string diagnosticFile)
     {
+        _diagnostics.SetSource(diagnosticFile, source);
         var lexer = new Lexer(source, _diagnostics, diagnosticFile);
         var tokens = lexer.Tokenize().ToList();
         var parser = new Parser(tokens, _diagnostics, diagnosticFile);

@@ -1,0 +1,13 @@
+Contract T {
+    static fn Main() {
+        var f = fun (a: int) -> {
+            return a + 1;
+        // missing lambda closing brace
+        var x = 1;
+        var y = 2;
+        var z = 3;
+    }
+}
+
+// EXPECT-ERROR: 9:6
+// EXPECT-ERROR: 10:2

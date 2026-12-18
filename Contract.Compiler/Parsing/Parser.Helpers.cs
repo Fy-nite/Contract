@@ -61,21 +61,32 @@ namespace Contract.Compiler.Parsing
             if (Match(TokenType.Less))
             {
                 type += "<";
-                if (!Check(TokenType.Greater) && !Check(TokenType.GreaterGreater))
+                bool malformed = false;
+                while (!Check(TokenType.Greater) && !Check(TokenType.GreaterGreater) && !IsAtEnd())
                 {
-                    do
+                    int before = _current;
+                    type += ParseType();
+                    if (Match(TokenType.Comma))
                     {
-                        type += ParseType();
-                        if (Check(TokenType.Comma))
-                        {
-                            Advance();
-                            type += ", ";
-                        }
-                    } while (!Check(TokenType.Greater) && !Check(TokenType.GreaterGreater) && !IsAtEnd());
+                        type += ", ";
+                        continue;
+                    }
+                    if (!Check(TokenType.Greater) && !Check(TokenType.GreaterGreater))
+                    {
+                        // The source has something other than ',' or '>' after
+                        // a type argument (e.g. `List<int = null`). Report once
+                        // and stop; continuing would spin forever on the token.
+                        var anchor = _current > 0 ? Previous : Current;
+                        AddError("Expected ',' or '>' after generic type argument", anchor.Line, anchor.EndColumn);
+                        malformed = true;
+                        break;
+                    }
+                    if (_current == before) break; // defensive: no progress
                 }
                 if (Check(TokenType.GreaterGreater))
                     SplitGreaterGreater();
-                Consume(TokenType.Greater, "Expected '>' after generic type arguments");
+                if (!malformed)
+                    Consume(TokenType.Greater, "Expected '>' after generic type arguments");
                 type += ">";
             }
 
@@ -91,20 +102,173 @@ namespace Contract.Compiler.Parsing
         {
             var block = new BlockStatement(Current.Line, Current.Column);
 
-            while (!Check(TokenType.RBrace) && !IsAtEnd())
+            while (!Check(TokenType.RBrace) && !AtBlockBoundary())
             {
                 int startPos = _current;
                 block.Statements.Add(ParseStatement());
                 if (_current == startPos && !IsAtEnd())
                 {
                     AddError($"Unexpected token in block: {Current.Type}", Current.Line, Current.Column);
-                    Advance();
+                    RecoverStatement();
                 }
             }
 
-            Consume(TokenType.RBrace, "Expected '}' after block");
+            ExpectClosing(TokenType.RBrace, "Expected '}' after block");
 
             return block;
+        }
+
+        /// <summary>
+        /// Consumes a statement-terminating <c>;</c>. On failure the error is
+        /// reported where the semicolon belongs (just past the previous token)
+        /// rather than at whatever token follows, and the rest of that physical
+        /// line is skipped so a single missing semicolon doesn't turn every
+        /// following token into its own error. The first token of the next
+        /// line is left alone — it is normally the next valid statement.
+        /// </summary>
+        private void ExpectSemicolon(string message, int errorsBefore = -1)
+        {
+            if (Check(TokenType.Semicolon))
+            {
+                Advance();
+                return;
+            }
+
+            // A malformed token was already diagnosed by the lexer (e.g. an
+            // unterminated string). Don't add a secondary "Expected ';'".
+            if (_current > 0 && Previous.HasError) return;
+
+            // If the expression/declaration before the semicolon already
+            // reported an error, don't pile a secondary "Expected ';'" on top;
+            // just recover to the end of its line.
+            if (errorsBefore >= 0 && _diagnostics.ErrorCount > errorsBefore)
+            {
+                RecoverLine();
+                return;
+            }
+
+            var anchor = _current > 0 ? Previous : Current;
+            AddError(message, anchor.Line, anchor.EndColumn);
+            SkipRestOfLine(anchor.Line);
+        }
+
+        /// <summary>
+        /// Skips the remainder of the current physical line after a parse
+        /// failure. Enclosing delimiters and switch arm boundaries are left
+        /// untouched so the enclosing parser can still close its construct.
+        /// </summary>
+        private void SkipRestOfLine(int line)
+        {
+            while (!IsAtEnd() && Current.Line == line)
+            {
+                var type = Current.Type;
+                if (type is TokenType.RBrace or TokenType.RParen or TokenType.RBracket
+                    or TokenType.Case or TokenType.Else)
+                    return;
+
+                bool semicolon = type == TokenType.Semicolon;
+                Advance();
+                if (semicolon) return;
+            }
+        }
+
+        /// <summary>
+        /// Recovers from a malformed statement that consumed at least one
+        /// token: skip the rest of the line it ended on. Used when the
+        /// statement's own parser already emitted an error.
+        /// </summary>
+        private void RecoverLine()
+        {
+            if (IsAtEnd()) return;
+            // Only skip trailing tokens on the same physical line. If the
+            // current token is already on a later line it is the next valid
+            // statement — leave it for the block loop to parse.
+            if (_current > 0 && Previous.Line == Current.Line)
+                SkipRestOfLine(Current.Line);
+        }
+
+        private void ExpectClosing(TokenType type, string message)
+        {
+            if (Check(type))
+            {
+                Advance();
+                return;
+            }
+
+            // Missing closing delimiter: report at the end of the last token
+            // that belonged to the construct and leave the current token
+            // unconsumed — it belongs to the enclosing scope.
+            var anchor = _current > 0 ? Previous : Current;
+            AddError(message, anchor.Line, anchor.EndColumn);
+        }
+
+        /// <summary>
+        /// Tokens that begin the next contract member / declaration (or close
+        /// an enclosing expression), and therefore cannot start a statement
+        /// inside an open block. Encountering one while a block is still open
+        /// means its closing <c>}</c> was forgotten; stop the block there so
+        /// the next declaration parses cleanly instead of being swallowed.
+        /// </summary>
+        private bool AtDeclarationBoundary()
+        {
+            if (IsAtEnd()) return true;
+            return Current.Type is TokenType.Contract or TokenType.Struct or TokenType.Enum
+                or TokenType.Namespace or TokenType.Import or TokenType.Export or TokenType.Extend
+                or TokenType.Type or TokenType.Types
+                or TokenType.Public or TokenType.Private or TokenType.Protected or TokenType.Internal
+                or TokenType.Static or TokenType.Constructor or TokenType.Invariant
+                or TokenType.Catch or TokenType.Finally
+                or TokenType.RParen or TokenType.RBracket
+                || CheckFn();
+        }
+
+        /// <summary>Block-level boundary also includes switch-arm and else
+        /// markers, which terminate an enclosing statement block.</summary>
+        private bool AtBlockBoundary()
+        {
+            if (AtDeclarationBoundary()) return true;
+            if (Current.Type is TokenType.Case or TokenType.Else) return true;
+            // `name: Type;` at statement level is a contract/struct field,
+            // not a statement — signals a missing '}' before a field member.
+            if (Current.Type == TokenType.Identifier && CheckNext(TokenType.Colon)) return true;
+            return false;
+        }
+
+        /// <summary>Tokens that begin a top-level declaration (a contract
+        /// missing its closing brace must stop before the next one).</summary>
+        private bool AtContractBoundary()
+        {
+            if (IsAtEnd()) return true;
+            return Current.Type is TokenType.Contract or TokenType.Namespace or TokenType.Import
+                or TokenType.Export or TokenType.Extend or TokenType.Type or TokenType.Types;
+        }
+
+        /// <summary>Boundary for field/body lists (structs, enums, sum types,
+        /// indexer accessors): anything that starts the next member or top-level
+        /// declaration and cannot be a member of the open body.</summary>
+        private bool AtMemberBoundary()
+        {
+            if (IsAtEnd()) return true;
+            if (AtContractBoundary()) return true;
+            return Current.Type is TokenType.Struct or TokenType.Enum
+                or TokenType.Public or TokenType.Private or TokenType.Protected or TokenType.Internal
+                or TokenType.Static or TokenType.Constructor or TokenType.Invariant
+                or TokenType.Var or TokenType.Let or TokenType.Const
+                or TokenType.RParen or TokenType.RBracket
+                || CheckFn();
+        }
+
+        /// <summary>
+        /// Panic recovery when a block statement made no progress: drop the
+        /// offending token and skip the remainder of its line.
+        /// </summary>
+        private void RecoverStatement()
+        {
+            if (IsAtEnd() || Check(TokenType.RBrace)) return;
+            if (AtBlockBoundary()) return;
+            int line = Current.Line;
+            Advance();
+            SkipRestOfLine(line);
         }
 
         private bool Match(params TokenType[] types)
@@ -145,7 +309,11 @@ namespace Contract.Compiler.Parsing
         {
             if (Check(type)) return Advance();
             
-            AddError(message, Current.Line, Current.Column);
+            // If an inner parser already reported an error at this exact token
+            // (e.g. the ')' of a nested paren failed before the outer ')' was
+            // checked), don't stack a second delimiter error on the same spot.
+            if (!_diagnostics.HasErrorAt(Current.Line, Current.Column, _sourceFile))
+                AddError(message, Current.Line, Current.Column);
             return new Token(TokenType.Identifier, "", Current.Line, Current.Column);
         }
 

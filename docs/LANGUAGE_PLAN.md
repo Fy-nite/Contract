@@ -1,5 +1,10 @@
 # Contract language — v1 Roadmap and Implementation Plan
 
+> **Historical document.** This was a planning note from the early v1
+> prototype (nearley parser, C compiler); none of it describes the current
+> C#/.NET compiler pipeline. See [CONTRACT_LANGUAGE.md](CONTRACT_LANGUAGE.md)
+> for the language as implemented today.
+
 This document outlines concrete plans to evolve the Contract language tooling at three different levels. It gives options, estimated effort, deliverables, milestones, risks, and recommended next steps so we can pick a pragmatic path forward.
 
 ## Goals

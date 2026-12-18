@@ -1,0 +1,8 @@
+import __builtin.std;
+import "../../libs/ContractStdlib/src/Derive/Derive.ct";
+
+<Derive(NotARealDerive)>
+Contract Bad {
+    static fn Main() {
+    }
+}

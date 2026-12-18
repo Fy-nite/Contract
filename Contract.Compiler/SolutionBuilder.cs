@@ -16,6 +16,7 @@ public class ProjectBuildResult
     public required string ProjectPath { get; init; }
     public required string OutputPath { get; init; }
     public required DiagnosticBag Diagnostics { get; init; }
+    public Dictionary<string, string> ExpandedSources { get; init; } = new();
     public bool Success => !Diagnostics.HasErrors;
 }
 
@@ -103,33 +104,14 @@ public static class SolutionBuilder
     private static ProjectBuildResult BuildSingleProject(
         ContractProject project, string projectDir, string outDir, bool staticLink)
     {
-        var diagnostics = new DiagnosticBag();
-
-        // Use the compiler pipeline directly (no runtime reference needed)
-        var symbolTable = new StandardLibrary.SymbolTable();
-        StandardLibrary.StdlibCatalog.RegisterInto(symbolTable);
-
+        var compiled = ProjectCompiler.Compile(project, new ProjectCompileOptions
+        {
+            GenerateCode = true,
+        });
+        var diagnostics = compiled.Diagnostics;
         bool hasMain = project.MainPath != null && File.Exists(project.MainPath);
 
-        var driver = new CompilerDriver(diagnostics);
-        Program program;
-        if (hasMain)
-        {
-            program = driver.Compile(project.MainPath!);
-        }
-        else
-        {
-            // Library with Sources globs, no main file
-            var sourceFiles = new List<string>();
-            foreach (var pattern in project.Sources!)
-            {
-                sourceFiles.AddRange(ContractProject.ExpandGlob(project.RootPath!, pattern)
-                    .Where(f => f.EndsWith(".ct", StringComparison.OrdinalIgnoreCase)));
-            }
-            program = driver.Compile(sourceFiles, project.RootPath!);
-        }
-
-        if (diagnostics.HasErrors)
+        if (!compiled.Success || compiled.IrText == null)
         {
             diagnostics.ReportToConsole();
             return new ProjectBuildResult
@@ -138,42 +120,10 @@ public static class SolutionBuilder
                 ProjectPath = projectDir,
                 OutputPath = "",
                 Diagnostics = diagnostics,
+                ExpandedSources = compiled.ExpandedSources,
             };
         }
-
-        string? mainRef = hasMain ? project.MainPath : null;
-        var analyzer = new Semantics.SemanticAnalyzer(symbolTable, diagnostics, mainRef, project.IsExecutable);
-        analyzer.Analyze(program);
-
-        if (diagnostics.HasErrors)
-        {
-            diagnostics.ReportToConsole();
-            return new ProjectBuildResult
-            {
-                Project = project,
-                ProjectPath = projectDir,
-                OutputPath = "",
-                Diagnostics = diagnostics,
-            };
-        }
-
-        var codeGen = new CodeGen.IRCodeGenerator(diagnostics);
-        codeGen.Generate(program);
-
-        if (diagnostics.HasErrors)
-        {
-            diagnostics.ReportToConsole();
-            return new ProjectBuildResult
-            {
-                Project = project,
-                ProjectPath = projectDir,
-                OutputPath = "",
-                Diagnostics = diagnostics,
-            };
-        }
-
-        diagnostics.ReportWarningsToConsole();
-        string ir = codeGen.GetIRText();
+        string ir = compiled.IrText;
 
         // Name the output by the project name so that multiple sub-projects
         // sharing the solution's output directory don't overwrite each other.
@@ -190,6 +140,7 @@ public static class SolutionBuilder
                 ProjectPath = projectDir,
                 OutputPath = outFile,
                 Diagnostics = diagnostics,
+                ExpandedSources = compiled.ExpandedSources,
             };
         }
 
@@ -211,6 +162,7 @@ public static class SolutionBuilder
             ProjectPath = projectDir,
             OutputPath = outFile,
             Diagnostics = diagnostics,
+            ExpandedSources = compiled.ExpandedSources,
         };
     }
 

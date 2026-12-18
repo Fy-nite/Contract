@@ -609,7 +609,7 @@ public class SymbolIndex
     /// <summary>Markdown for a stdlib module hover, including its XML class doc.</summary>
     private string ModuleHoverText(CompilationResult result, string displayName, string modulePath)
     {
-        var moduleType = result.SymbolTable.GetExternalMethods(modulePath).FirstOrDefault()?.Info.DeclaringType;
+        var moduleType = result.SymbolTable.GetExternalMethods(modulePath).FirstOrDefault()?.DeclaringTypeFullName;
         var typeDoc = moduleType != null ? XmlDocs?.GetTypeDoc(moduleType) : null;
         string hover = $"**module** `{displayName}`";
         if (typeDoc?.Summary != null) hover += $"\n\n{typeDoc.Summary}";
@@ -746,15 +746,15 @@ public class SymbolIndex
     /// <summary>Plain signature text: IO.Println(contents: object) -> void.</summary>
     public static string ExternalSignatureText(ExternalMethod m)
     {
-        string ps = string.Join(", ", m.Info.GetParameters().Select(p => $"{p.Name}: {MapSystemType(p.ParameterType)}"));
-        string ret = MapSystemType(m.Info.ReturnType);
+        string ps = string.Join(", ", m.Parameters.Select(p => $"{p.Name}: {MapSystemType(p.Type)}"));
+        string ret = MapSystemType(m.ReturnType);
         return $"{m.ClassName}.{m.MethodName}({ps}) -> {ret}";
     }
 
     /// <summary>Markdown for a stdlib method, including its XML doc comment when available.</summary>
     public string ExternalMethodMarkdown(ExternalMethod m)
     {
-        var doc = XmlDocs?.GetMethodDoc(m.Info);
+        var doc = XmlDocs?.GetMethodDoc(m);
         if (doc == null) return ExternalMethodSignature(m);
 
         var sb = new StringBuilder();
@@ -763,7 +763,7 @@ public class SymbolIndex
         if (doc.Params.Count > 0)
         {
             sb.Append("\n\n| Param | Description |\n|---|---|\n");
-            foreach (var p in m.Info.GetParameters())
+            foreach (var p in m.Parameters)
             {
                 if (doc.Params.TryGetValue(p.Name ?? "", out var pd))
                     sb.Append("| `").Append(p.Name).Append("` | ").Append(pd).Append(" |\n");
@@ -774,17 +774,17 @@ public class SymbolIndex
         return sb.ToString();
     }
 
-    public static string MapSystemType(Type t)
+    public static string MapSystemType(MetadataTypeRef t)
     {
-        if (t == typeof(string)) return "string";
-        if (t == typeof(int)) return "int";
-        if (t == typeof(double)) return "double";
-        if (t == typeof(float)) return "float";
-        if (t == typeof(bool)) return "bool";
-        if (t == typeof(long)) return "long";
-        if (t == typeof(object)) return "object";
-        if (t == typeof(void)) return "void";
-        if (t.IsArray) return MapSystemType(t.GetElementType()!) + "[]";
+        if (t.Is("System.String")) return "string";
+        if (t.Is("System.Int32")) return "int";
+        if (t.Is("System.Double")) return "double";
+        if (t.Is("System.Single")) return "float";
+        if (t.Is("System.Boolean")) return "bool";
+        if (t.Is("System.Int64")) return "long";
+        if (t.Is("System.Object")) return "object";
+        if (t.Is("System.Void")) return "void";
+        if (t.IsArray) return MapSystemType(t.ElementType ?? t) + "[]";
         return t.Name;
     }
 
@@ -1395,7 +1395,7 @@ public class SymbolIndex
 
     private CompletionItem ExternalCompletion(ExternalMethod m)
     {
-        var doc = XmlDocs?.GetMethodDoc(m.Info);
+        var doc = XmlDocs?.GetMethodDoc(m);
         return new CompletionItem
         {
             Label = m.MethodName,
@@ -1502,17 +1502,17 @@ public class SymbolIndex
 
     private SignatureInformation SignatureFromExternal(ExternalMethod m)
     {
-        var doc = XmlDocs?.GetMethodDoc(m.Info);
+        var doc = XmlDocs?.GetMethodDoc(m);
         var sig = new SignatureInformation
         {
             Label = ExternalSignatureText(m),
             Documentation = doc?.Summary,
         };
-        foreach (var p in m.Info.GetParameters())
+        foreach (var p in m.Parameters)
         {
             sig.Parameters.Add(new ParameterInformation
             {
-                Label = $"{p.Name}: {MapSystemType(p.ParameterType)}",
+                Label = $"{p.Name}: {MapSystemType(p.Type)}",
                 Documentation = doc?.Params.GetValueOrDefault(p.Name ?? ""),
             });
         }

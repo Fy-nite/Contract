@@ -45,6 +45,18 @@ namespace Contract.Cli
                 return BuildProject(args.Skip(1).ToArray());
             }
 
+            if (args.Length > 0 && args[0] == "check")
+            {
+                // Typecheck only: ccl check [path] [--diagnostics text|json]
+                return CheckProject(args.Skip(1).ToArray());
+            }
+
+            if (args.Length > 0 && args[0] == "fmt")
+            {
+                // Format source files: ccl fmt [files...] [--check] [--tabs] [--tab-size N]
+                return FormatFiles(args.Skip(1).ToArray());
+            }
+
             if (args.Length > 0 && args[0] == "doc")
             {
                 // Generate API documentation: ccl doc [--format html|md] [--output dir] [--title title]
@@ -129,6 +141,8 @@ namespace Contract.Cli
             var listImports = false;
             var rids = new System.Collections.Generic.List<string>();
             var files = new System.Collections.Generic.List<string>();
+            var generateSources = false;
+            string? generatedSourcesDir = null;
 
             for (int i = 0; i < args.Length; i++)
             {
@@ -177,13 +191,32 @@ namespace Contract.Cli
                         cacheDir = args[i]; break;
                     case "--emit-callgraph": emitCallgraph = true; break;
                     case "--list-imports": listImports = true; break;
+                    case "--generate-sources": generateSources = true; break;
+                    case "--diagnostics":
+                        if (++i >= args.Length) { Error("--diagnostics requires text|json"); return 1; }
+                        var diagFormat = args[i].ToLowerInvariant();
+                        if (diagFormat is not ("text" or "json")) { Error("--diagnostics must be text or json"); return 1; }
+                        Contract.Compiler.Diagnostics.DiagnosticBag.ConsoleFormat = diagFormat;
+                        break;
                     case "run":
                         break; // subcommand marker; the remaining positional is the file
                     case "bundle":
                         bundle = true;
                         break; // subcommand marker; the remaining positional is the file
                     default:
-                        if (args[i].StartsWith('-')) { Error($"Unknown option: {args[i]}"); return 1; }
+                        if (args[i].StartsWith("--generate-sources="))
+                        {
+                            generateSources = true;
+                            generatedSourcesDir = args[i].Substring("--generate-sources=".Length);
+                            if (string.IsNullOrWhiteSpace(generatedSourcesDir)) { Error("--generate-sources=<dir> requires a directory"); return 1; }
+                            break;
+                        }
+                        if (args[i].StartsWith('-'))
+                        {
+                            string? suggestion = SuggestOption(args[i], new[] { "--help", "--version", "--compile", "--bundle", "--debug", "--verbose", "--single-file", "--host", "--rid", "--output", "--format", "--method", "--bind", "--link", "--jit", "--emit", "--cache", "--emit-callgraph", "--list-imports", "--diagnostics", "--generate-sources" });
+                            Error($"Unknown option: {args[i]}" + (suggestion != null ? $" (did you mean '{suggestion}'?)" : ""));
+                            return 1;
+                        }
                         files.Add(args[i]); break;
                 }
             }
@@ -388,7 +421,7 @@ namespace Contract.Cli
 
                 // ── Compile .ct source ────────────────────────────────────
                 if (verbose) Console.Error.WriteLine($"; Compiling {filePath}");
-                var ir = ContractCompiler.CompileFile(filePath, out var diagnostics,
+                var ir = ContractCompiler.CompileFileWithSources(filePath, out var diagnostics, out var expandedSources,
                     bindAssembliesForCompiler, linkedAssemblies: clonedLinked);
                 if (ir == null)
                 {
@@ -396,6 +429,11 @@ namespace Contract.Cli
                     return 1;
                 }
                 diagnostics.ReportWarningsToConsole();
+                if (generateSources)
+                {
+                    WriteGeneratedSources(expandedSources, sourceDir,
+                        generatedSourcesDir);
+                }
                 if (debug)
                 {
                     Console.WriteLine(ir);
@@ -476,7 +514,7 @@ namespace Contract.Cli
         static readonly System.Collections.Generic.HashSet<string> StdlibModuleNames = new(StringComparer.Ordinal)
         {
             "IO", "String", "Math", "Convert", "Random", "List", "Dict", "Array",
-            "File", "Environment", "GC", "Debug", "Time", "Thread", "Reflect",
+            "File", "Environment", "GC", "Debug", "Time", "Thread", "Reflect", "Compile",
         };
 
         /// <summary>Resolves a host runtime type name across loaded assemblies
@@ -567,6 +605,8 @@ Usage:
   contract bundle <file> [options]      Compile and wrap in a standalone executable
   contract new [name] [options]         Scaffold a project (creates contract.ctproj + src/)
   contract build [options]              Build the project in the current directory
+  contract check [path] [options]       Typecheck without emitting
+  contract fmt [files...] [options]     Format .ct source files
   contract lsp [--trace]                Run the language server (LSP over stdio)
   contract debug [file.ct]              Run the debug adapter (DAP over stdio)
   contract --test                       Run the compiler test suite
@@ -589,6 +629,8 @@ Options:
       --emit <dir>       Write JIT-generated C# source to <dir> (requires --jit)
       --cache <dir>      Cache JIT-compiled DLLs to <dir> (requires --jit)
       --emit-callgraph   Print per-method call frequency after execution
+      --diagnostics <fmt>  Diagnostic format: text (default) | json (stderr)
+      --generate-sources[=<dir>]  Write expanded source after compile-time attribute hooks
       --rid <list>       RIDs for self-contained publish, comma-separated (e.g. win-x64,linux-x64)
       --single-file      With --rid, publish as a single-file executable
       --version          Print the compiler version
@@ -597,10 +639,14 @@ Options:
 Project commands:
   contract new myapp [--type exe|lib] [--namespace com.example] [--template <path|name>]
                        Create myapp/ from a template directory or named template
-  contract build [--run] [--static] [--output path]
+  contract build [--run] [--static] [--diagnostics text|json] [--output path] [--generate-sources[=<dir>]]
                           Read ./contract.ctproj, compile the main file
                           (always emits a .orbt binary module)
                          --static resolves imports at build time
+  contract check [path] [--diagnostics text|json]
+                          Typecheck a project or .ct file without emitting output
+  contract fmt [files...] [--check] [--tabs] [--tab-size N]
+                          Format .ct files (or a project's Sources) in place
   contract restore            Restore NuGet packages for this project
   contract doc [--format html|md]  Generate API docs from /// comments
   contract install <pkg[@ver]>    Install a package from the Purr registry
@@ -729,6 +775,8 @@ Examples:
         {
             bool run = false;
             bool staticLink = false;
+            bool generateSources = false;
+            string? generatedSourcesDir = null;
             string? output = null;
             for (int i = 0; i < args.Length; i++)
             {
@@ -736,13 +784,37 @@ Examples:
                 {
                     case "--run": run = true; break;
                     case "--static": staticLink = true; break;
+                    case "--generate-sources": generateSources = true; break;
+                    case "--diagnostics":
+                        if (++i >= args.Length) { Error("--diagnostics requires text|json"); return 1; }
+                        var diagFormat = args[i].ToLowerInvariant();
+                        if (diagFormat is not ("text" or "json")) { Error("--diagnostics must be text or json"); return 1; }
+                        Contract.Compiler.Diagnostics.DiagnosticBag.ConsoleFormat = diagFormat;
+                        break;
                     case "-o" or "--output":
                         if (++i >= args.Length) { Error("--output requires a path"); return 1; }
                         output = args[i];
                         break;
                     default:
                         if (args[i].StartsWith("--output=")) { output = args[i].Substring("--output=".Length); }
-                        else if (args[i].StartsWith('-')) { Error($"Unknown option: {args[i]}"); return 1; }
+                        else if (args[i].StartsWith("--generate-sources="))
+                        {
+                            generateSources = true;
+                            generatedSourcesDir = args[i].Substring("--generate-sources=".Length);
+                            if (string.IsNullOrWhiteSpace(generatedSourcesDir)) { Error("--generate-sources=<dir> requires a directory"); return 1; }
+                        }
+                        else if (args[i].StartsWith("--diagnostics="))
+                        {
+                            var diagFormat2 = args[i].Substring("--diagnostics=".Length).ToLowerInvariant();
+                            if (diagFormat2 is not ("text" or "json")) { Error("--diagnostics must be text or json"); return 1; }
+                            Contract.Compiler.Diagnostics.DiagnosticBag.ConsoleFormat = diagFormat2;
+                        }
+                        else if (args[i].StartsWith('-'))
+                        {
+                            string? suggestion = SuggestOption(args[i], new[] { "--run", "--static", "--output", "--diagnostics", "--generate-sources" });
+                            Error($"Unknown option: {args[i]}" + (suggestion != null ? $" (did you mean '{suggestion}'?)" : ""));
+                            return 1;
+                        }
                         break;
                 }
             }
@@ -787,17 +859,18 @@ Examples:
 
             // ── Route to the correct build mode ───────────────────────
             if (project.Projects != null && project.Projects.Count > 0)
-                return BuildSolution(project, staticLink, output);
+                return BuildSolution(project, staticLink, output, generateSources, generatedSourcesDir);
 
             if (project.Sources != null && project.Sources.Count > 0)
-                return BuildGlobCompile(project, staticLink, output);
+                return BuildGlobCompile(project, staticLink, output, generateSources, generatedSourcesDir);
 
             // Single-file mode (existing behavior)
-            return BuildSingleFile(project, staticLink, run, output);
+            return BuildSingleFile(project, staticLink, run, output, generateSources, generatedSourcesDir);
         }
 
         /// <summary>Multi-project solution build: `ccl build` with a Projects array.</summary>
-        static int BuildSolution(Contract.Compiler.ContractProject project, bool staticLink, string? output)
+        static int BuildSolution(Contract.Compiler.ContractProject project, bool staticLink, string? output,
+            bool generateSources = false, string? generatedSourcesDir = null)
         {
             // Pre-load NuGet assemblies for <ClrImport> resolution
             PreloadNuGetAssemblies(project.RootPath);
@@ -806,6 +879,16 @@ Examples:
             try
             {
                 var result = Contract.Compiler.SolutionBuilder.Build(project, staticLink, output);
+                if (generateSources)
+                {
+                    foreach (var proj in result.Projects)
+                    {
+                        if (proj.ExpandedSources.Count == 0) continue;
+                        string baseDir = proj.Project.RootPath ?? project.RootPath!;
+                        WriteGeneratedSources(proj.ExpandedSources, baseDir, generatedSourcesDir,
+                            generatedSourcesDir == null ? Path.Combine("generated-sources", proj.Project.Name ?? "project") : null);
+                    }
+                }
                 if (!result.Success)
                 {
                     var failed = result.Projects.Where(p => !p.Success).ToList();
@@ -827,7 +910,8 @@ Examples:
         }
 
         /// <summary>Glob-compile mode: `ccl build` with a Sources array.</summary>
-        static int BuildGlobCompile(Contract.Compiler.ContractProject project, bool staticLink, string? output)
+        static int BuildGlobCompile(Contract.Compiler.ContractProject project, bool staticLink, string? output,
+            bool generateSources = false, string? generatedSourcesDir = null)
         {
             bool hasMain = project.MainPath != null && File.Exists(project.MainPath);
             if (!hasMain && project.IsExecutable)
@@ -839,13 +923,9 @@ Examples:
             // Pre-load NuGet assemblies for <ClrImport> resolution
             PreloadNuGetAssemblies(project.RootPath);
 
-            // Expand globs
-            var sourceFiles = new List<string>();
-            foreach (var pattern in project.Sources!)
-            {
-                sourceFiles.AddRange(ExpandGlob(project.RootPath!, pattern)
-                    .Where(f => f.EndsWith(".ct", StringComparison.OrdinalIgnoreCase)));
-            }
+            // Expand globs (ProjectCompiler performs the actual load with the
+            // same source set; this count is for the progress line/validation).
+            var sourceFiles = Contract.Compiler.ProjectCompiler.CollectProjectSources(project);
 
             if (sourceFiles.Count == 0)
             {
@@ -855,51 +935,23 @@ Examples:
 
             Console.WriteLine($"Glob compile: {sourceFiles.Count} file(s)");
 
-            var diagnostics = new Contract.Compiler.Diagnostics.DiagnosticBag();
-            var symbolTable = new Contract.Compiler.StandardLibrary.SymbolTable();
-            Contract.Compiler.StandardLibrary.StdlibCatalog.RegisterInto(symbolTable);
-
-            var driver = new Contract.Compiler.CompilerDriver(diagnostics);
-            var program = hasMain
-                ? driver.Compile(project.MainPath!, sourceFiles)
-                : driver.Compile(sourceFiles, project.RootPath!);
-
-            // Assembly-link: <AssemblyRef(...)> in sources + project LinkAssemblies.
-            Contract.Compiler.ClrReferenceLoader.LinkFromProgram(
-                program, hasMain ? project.MainPath : project.RootPath,
-                ResolveProjectLinks(project, project.RootPath), diagnostics,
-                symbolTable.GetBoundClasses());
-
-            if (diagnostics.HasErrors)
+            var compiled = Contract.Compiler.ProjectCompiler.Compile(project, new Contract.Compiler.ProjectCompileOptions
             {
-                diagnostics.ReportToConsole();
-                return 1;
-            }
-            diagnostics.ReportWarningsToConsole();
-
-            string? mainRef = hasMain ? project.MainPath : null;
-            var analyzer = new Contract.Compiler.Semantics.SemanticAnalyzer(symbolTable, diagnostics, mainRef, project.IsExecutable);
-            analyzer.Analyze(program);
-            if (diagnostics.HasErrors)
+                GenerateCode = true,
+            });
+            if (!compiled.Success)
             {
-                diagnostics.ReportToConsole();
+                compiled.Diagnostics.ReportToConsole();
                 return 1;
             }
 
-            var codeGen = new Contract.Compiler.CodeGen.IRCodeGenerator(diagnostics);
-            codeGen.Generate(program);
-            if (diagnostics.HasErrors)
-            {
-                diagnostics.ReportToConsole();
-                return 1;
-            }
-
-            string? ir = codeGen.GetIRText();
+            string? ir = compiled.IrText;
             if (ir == null)
             {
-                diagnostics.ReportToConsole();
+                compiled.Diagnostics.ReportToConsole();
                 return 1;
             }
+            var diagnostics = compiled.Diagnostics;
             string outDir = output != null
                 ? (Path.IsPathRooted(output) ? output : Path.Combine(project.RootPath!, output))
                 : (project.OutputPath ?? Path.Combine(project.RootPath!, "bin"));
@@ -919,6 +971,9 @@ Examples:
             var bytes = new ObjektRT.Core.Serialization.ORBTWriter().WriteModule(module);
             File.WriteAllBytes(outFile, bytes);
 
+            diagnostics.ReportWarningsToConsole();
+            if (generateSources)
+                WriteGeneratedSources(compiled.ExpandedSources, project.RootPath!, generatedSourcesDir);
             Console.WriteLine($"[{project.Type}] {project.Name} → {outFile}");
             return 0;
         }
@@ -953,7 +1008,8 @@ Examples:
         }
 
         /// <summary>Single-file mode: `ccl build` with a Main entry point.</summary>
-        static int BuildSingleFile(Contract.Compiler.ContractProject project, bool staticLink, bool run, string? output)
+        static int BuildSingleFile(Contract.Compiler.ContractProject project, bool staticLink, bool run, string? output,
+            bool generateSources = false, string? generatedSourcesDir = null)
         {
             if (project.MainPath == null || !File.Exists(project.MainPath))
             {
@@ -964,23 +1020,16 @@ Examples:
             // Pre-load NuGet assemblies for <ClrImport> resolution
             PreloadNuGetAssemblies(project.RootPath);
 
-            // Installed .coi/.purr package binding assemblies: project builds
-            // must see their [ClassBinding] types (e.g. V12.World) exactly like
-            // single-file `ccl -c` builds do, or scripts compiled from a
-            // project can't call the bindings their package provides.
-            var packageBindings = LoadPackageBindingAssemblies(project.RootPath);
-
-            var ir = Contract.Runtime.ContractCompiler.CompileFile(
-                project.MainPath, out var diagnostics,
-                bindingAssemblies: packageBindings,
-                linkedAssemblies: ResolveProjectLinks(project, project.RootPath),
-                isExecutable: project.IsExecutable);
-            if (ir == null)
+            var compiled = Contract.Compiler.ProjectCompiler.Compile(project, new Contract.Compiler.ProjectCompileOptions
             {
-                diagnostics.ReportToConsole();
+                GenerateCode = true,
+            });
+            if (!compiled.Success || compiled.IrText == null)
+            {
+                compiled.Diagnostics.ReportToConsole();
                 return 1;
             }
-            diagnostics.ReportWarningsToConsole();
+            string ir = compiled.IrText;
 
             string outDir = output != null
                 ? (Path.IsPathRooted(output) ? output : Path.Combine(project.RootPath!, output))
@@ -1001,6 +1050,9 @@ Examples:
             var bytes = new ObjektRT.Core.Serialization.ORBTWriter().WriteModule(module);
             File.WriteAllBytes(outFile, bytes);
 
+            compiled.Diagnostics.ReportWarningsToConsole();
+            if (generateSources)
+                WriteGeneratedSources(compiled.ExpandedSources, project.RootPath!, generatedSourcesDir);
             Console.WriteLine($"[{project.Type}] {project.Name} → {outFile}");
             if (run && project.IsExecutable)
             {
@@ -1020,6 +1072,246 @@ Examples:
                 Console.WriteLine("(library project — nothing to run)");
             }
             return 0;
+        }
+
+        /// <summary>Typechecks a project or a single .ct file without emitting output.</summary>
+        static int CheckProject(string[] args)
+        {
+            string? target = null;
+            bool generateSources = false;
+            string? generatedSourcesDir = null;
+            for (int i = 0; i < args.Length; i++)
+            {
+                switch (args[i])
+                {
+                    case "--diagnostics":
+                        if (++i >= args.Length) { Error("--diagnostics requires text|json"); return 1; }
+                        var fmt = args[i].ToLowerInvariant();
+                        if (fmt is not ("text" or "json")) { Error("--diagnostics must be text or json"); return 1; }
+                        Contract.Compiler.Diagnostics.DiagnosticBag.ConsoleFormat = fmt;
+                        break;
+                    case "--generate-sources": generateSources = true; break;
+                    case "-h" or "--help":
+                        Console.WriteLine("Usage: ccl check [path] [--diagnostics text|json] [--generate-sources[=<dir>]]");
+                        Console.WriteLine("Typechecks the project or .ct file at path (default: current directory).");
+                        Console.WriteLine("--generate-sources writes the expanded source after compile-time attribute hooks.");
+                        return 0;
+                    default:
+                        if (args[i].StartsWith("--generate-sources="))
+                        {
+                            generateSources = true;
+                            generatedSourcesDir = args[i].Substring("--generate-sources=".Length);
+                            if (string.IsNullOrWhiteSpace(generatedSourcesDir)) { Error("--generate-sources=<dir> requires a directory"); return 1; }
+                            break;
+                        }
+                        if (args[i].StartsWith('-'))
+                        {
+                            string? suggestion = SuggestOption(args[i], new[] { "--diagnostics", "--help", "--generate-sources" });
+                            Error($"Unknown option: {args[i]}" + (suggestion != null ? $" (did you mean '{suggestion}'?)" : ""));
+                            return 1;
+                        }
+                        target = args[i];
+                        break;
+                }
+            }
+
+            string input = target ?? Directory.GetCurrentDirectory();
+            if (File.Exists(input) && input.EndsWith(".ct", StringComparison.OrdinalIgnoreCase))
+            {
+                var fileResult = Contract.Compiler.ProjectCompiler.CompileFile(input,
+                    new Contract.Compiler.ProjectCompileOptions { GenerateCode = false });
+                if (generateSources && fileResult.Success)
+                    WriteGeneratedSources(fileResult.ExpandedSources, Path.GetDirectoryName(Path.GetFullPath(input))!, generatedSourcesDir);
+                return ReportCheckResult(fileResult);
+            }
+
+            Contract.Compiler.ContractProject? project;
+            try { project = Contract.Compiler.ContractProject.Load(input); }
+            catch (FormatException ex) { Error(ex.Message); return 1; }
+            if (project == null)
+            {
+                Error($"No project found at '{input}' (expected {Contract.Compiler.ContractProject.FileName} or a .ct file).");
+                return 1;
+            }
+
+            PreloadNuGetAssemblies(project.RootPath);
+            if (project.Projects != null && project.Projects.Count > 0)
+            {
+                bool allOk = true;
+                foreach (var rel in project.Projects)
+                {
+                    string subPath = Path.Combine(project.RootPath!, rel.Replace('/', Path.DirectorySeparatorChar));
+                    Contract.Compiler.ContractProject? sub;
+                    try { sub = Contract.Compiler.ContractProject.Load(subPath); }
+                    catch (FormatException ex) { Error(ex.Message); allOk = false; continue; }
+                    if (sub == null) { Error($"Sub-project not found: {rel}"); allOk = false; continue; }
+                    var subResult = Contract.Compiler.ProjectCompiler.Compile(sub,
+                        new Contract.Compiler.ProjectCompileOptions { GenerateCode = false });
+                    if (generateSources && subResult.Success)
+                        WriteGeneratedSources(subResult.ExpandedSources, sub.RootPath!, generatedSourcesDir,
+                            generatedSourcesDir == null ? Path.Combine("generated-sources", sub.Name ?? "project") : null);
+                    if (ReportCheckResult(subResult) != 0) allOk = false;
+                }
+                return allOk ? 0 : 1;
+            }
+
+            var result = Contract.Compiler.ProjectCompiler.Compile(project,
+                new Contract.Compiler.ProjectCompileOptions { GenerateCode = false });
+            if (generateSources && result.Success)
+                WriteGeneratedSources(result.ExpandedSources, project.RootPath!, generatedSourcesDir);
+            return ReportCheckResult(result);
+        }
+
+        static void WriteGeneratedSources(Dictionary<string, string> expandedSources, string baseDir,
+            string? outDir, string? defaultSubdir = null)
+        {
+            if (expandedSources.Count == 0) return;
+            string root;
+            if (!string.IsNullOrEmpty(outDir))
+                root = Path.IsPathRooted(outDir) ? outDir : Path.Combine(Environment.CurrentDirectory, outDir);
+            else
+                root = Path.Combine(baseDir, defaultSubdir ?? "generated-sources");
+            root = Path.GetFullPath(root);
+            Directory.CreateDirectory(root);
+            foreach (var (path, text) in expandedSources)
+            {
+                string rel;
+                try { rel = Path.GetRelativePath(baseDir, path); }
+                catch { rel = Path.GetFileName(path); }
+                if (string.IsNullOrEmpty(rel) || rel.StartsWith("..", StringComparison.Ordinal) || Path.IsPathRooted(rel))
+                    rel = Path.GetFileName(path);
+                if (string.IsNullOrEmpty(rel) || rel == "<inline>") rel = "inline.ct";
+                string dest = Path.Combine(root, rel);
+                string? dir = Path.GetDirectoryName(dest);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                File.WriteAllText(dest, text);
+            }
+            Console.WriteLine($"Generated sources -> {root}");
+        }
+
+        static int ReportCheckResult(Contract.Compiler.ProjectCompileResult result)
+        {
+            if (!result.Success)
+            {
+                result.Diagnostics.ReportToConsole();
+                return 1;
+            }
+            result.Diagnostics.ReportWarningsToConsole();
+            return 0;
+        }
+
+        /// <summary>Formats .ct files (or a project's sources) with the language server's formatter.</summary>
+        static int FormatFiles(string[] args)
+        {
+            bool check = false;
+            bool tabs = false;
+            int tabSize = 2;
+            var files = new List<string>();
+            for (int i = 0; i < args.Length; i++)
+            {
+                switch (args[i])
+                {
+                    case "--check": check = true; break;
+                    case "--tabs": tabs = true; break;
+                    case "--tab-size":
+                        if (++i >= args.Length || !int.TryParse(args[i], out tabSize) || tabSize < 1 || tabSize > 16)
+                        {
+                            Error("--tab-size requires an integer 1-16"); return 1;
+                        }
+                        break;
+                    case "-h" or "--help":
+                        Console.WriteLine("Usage: ccl fmt [files...] [--check] [--tabs] [--tab-size N]");
+                        Console.WriteLine("Formats .ct files in place, or a project's Sources when no files are given.");
+                        return 0;
+                    default:
+                        if (args[i].StartsWith('-'))
+                        {
+                            string? suggestion = SuggestOption(args[i], new[] { "--check", "--tabs", "--tab-size", "--help" });
+                            Error($"Unknown option: {args[i]}" + (suggestion != null ? $" (did you mean '{suggestion}'?)" : ""));
+                            return 1;
+                        }
+                        files.Add(args[i]);
+                        break;
+                }
+            }
+
+            if (files.Count == 0)
+            {
+                Contract.Compiler.ContractProject? project = null;
+                try { project = Contract.Compiler.ContractProject.Load(Directory.GetCurrentDirectory()); }
+                catch (FormatException ex) { Error(ex.Message); return 1; }
+                if (project != null)
+                    files.AddRange(Contract.Compiler.ProjectCompiler.CollectProjectSources(project));
+            }
+            if (files.Count == 0)
+            {
+                Error("No input files specified and no project found in the current directory.");
+                return 1;
+            }
+
+            bool changed = false;
+            foreach (var file in files)
+            {
+                if (!File.Exists(file)) { Error($"File not found: {file}"); return 1; }
+                string source = File.ReadAllText(file);
+                var diagnostics = new Contract.Compiler.Diagnostics.DiagnosticBag { SourceCode = source };
+                var lexer = new Contract.Compiler.Parsing.Lexer(source, diagnostics, file);
+                var tokens = lexer.Tokenize().ToList();
+                if (diagnostics.HasErrors)
+                {
+                    diagnostics.ReportToConsole();
+                    return 1;
+                }
+                var options = new Contract.LanguageServer.Lsp.FormattingOptions
+                {
+                    TabSize = tabSize,
+                    InsertSpaces = !tabs,
+                };
+                string formatted = Contract.LanguageServer.Lsp.ContractFormatter.Format(source, tokens, options);
+                if (string.Equals(formatted, source, StringComparison.Ordinal)) continue;
+                changed = true;
+                if (check)
+                {
+                    Console.Error.WriteLine($"would reformat: {file}");
+                }
+                else
+                {
+                    File.WriteAllText(file, formatted);
+                    Console.WriteLine($"formatted: {file}");
+                }
+            }
+            return check && changed ? 1 : 0;
+        }
+
+        /// <summary>Simple edit-distance suggestion for mistyped CLI flags.</summary>
+        static string? SuggestOption(string input, IEnumerable<string> known)
+        {
+            string best = "";
+            int bestDist = 3; // threshold: suggest only close typos
+            foreach (var candidate in known)
+            {
+                int d = EditDistance(input.ToLowerInvariant(), candidate.ToLowerInvariant());
+                if (d < bestDist) { bestDist = d; best = candidate; }
+            }
+            return bestDist < 3 ? best : null;
+        }
+
+        static int EditDistance(string a, string b)
+        {
+            var prev = new int[b.Length + 1];
+            var cur = new int[b.Length + 1];
+            for (int j = 0; j <= b.Length; j++) prev[j] = j;
+            for (int i = 1; i <= a.Length; i++)
+            {
+                cur[0] = i;
+                for (int j = 1; j <= b.Length; j++)
+                {
+                    int cost = a[i - 1] == b[j - 1] ? 0 : 1;
+                    cur[j] = Math.Min(Math.Min(cur[j - 1] + 1, prev[j] + 1), prev[j - 1] + cost);
+                }
+                (prev, cur) = (cur, prev);
+            }
+            return prev[b.Length];
         }
 
         /// <summary>Generates API documentation: `ccl doc [--format html|md] [--output dir] [--title title]`.</summary>
@@ -2335,7 +2627,8 @@ Examples:
                 }
             }
 
-            var stdout = Console.Out;
+            var stdout = Console.OpenStandardOutput();
+            var stdin = Console.OpenStandardInput();
             Console.SetOut(Console.Error);
 
             ObjectRT.Dap.DapLog.Write(
@@ -2343,7 +2636,7 @@ Examples:
             AppDomain.CurrentDomain.UnhandledException += (_, e) =>
                 ObjectRT.Dap.DapLog.Write($"FATAL unhandled: {e.ExceptionObject}");
 
-            var server = new ObjectRT.Dap.DapServer(Console.In, stdout, new Contract.LanguageServer.Dap.ContractDapLoader());
+            var server = new ObjectRT.Dap.DapServer(stdin, stdout, new Contract.LanguageServer.Dap.ContractDapLoader());
             server.RunAsync().GetAwaiter().GetResult();
             return 0;
         }

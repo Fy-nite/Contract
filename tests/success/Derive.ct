@@ -1,0 +1,106 @@
+import __builtin.std;
+import "../../libs/ContractStdlib/src/Derive/Derive.ct";
+
+<Derive(ToString, Equatable, Duplicate)>
+Contract Point {
+    x: int;
+    y: int;
+    name: string;
+
+    <Skip>
+    internalId: int;
+
+    constructor() {
+        this.x = 0;
+        this.y = 0;
+        this.name = "";
+        this.internalId = 0;
+    }
+
+    static fn Main() {
+        var a: Point = new Point();
+        a.x = 3;
+        a.y = 4;
+        a.name = "p";
+        a.internalId = 99;
+        var b: Point = a.duplicate();
+        IO.Println(a.to_string());
+        IO.Println(a.equals(b));
+        b.x = 9;
+        IO.Println(a.equals(b));
+        IO.Println(b.to_string());
+    }
+}
+
+// A derive can satisfy an interface-style trait contract.
+<Derive(ToString)>
+Contract Box : HasToString {
+    label: string;
+
+    constructor() {
+        this.label = "box";
+    }
+
+    static fn Main() {
+        var b: Box = new Box();
+        IO.Println(b.to_string());
+    }
+}
+
+// Single-derive attributes are equivalent to Derive(...).
+<ToString>
+<Equatable>
+Contract Pair {
+    left: int;
+    right: int;
+
+    constructor() {
+        this.left = 1;
+        this.right = 2;
+    }
+
+    static fn Main() {
+        var p: Pair = new Pair();
+        IO.Println(p.to_string());
+        IO.Println(p.equals(p));
+    }
+}
+
+// Generic contracts keep their type parameters in generated signatures.
+<Derive(Equatable)>
+Contract Cell<T> {
+    public value: T;
+
+    constructor(v: T) {
+        this.value = v;
+    }
+}
+
+Contract GenericDemo {
+    static fn Main() {
+        var a: Cell<int> = new Cell<int>(4);
+        var b: Cell<int> = new Cell<int>(4);
+        var c: Cell<int> = new Cell<int>(5);
+        IO.Println(a.equals(b));
+        IO.Println(a.equals(c));
+    }
+}
+
+<Derive(ToString, MathOps)>
+Contract Vec2 {
+    x: int;
+    y: int;
+
+    constructor() {
+        this.x = 0;
+        this.y = 0;
+    }
+
+    static fn Main() {
+        var sum: Vec2 = Vec2.Add(new Vec2(), new Vec2());
+        IO.Println(sum.to_string());
+        var neg: Vec2 = Vec2.Neg(sum);
+        IO.Println(neg.to_string());
+    }
+}
+

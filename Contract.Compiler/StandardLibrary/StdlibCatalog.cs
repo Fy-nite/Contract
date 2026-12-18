@@ -40,6 +40,11 @@ public static class StdlibCatalog
 
     public static void RegisterInto(SymbolTable table)
     {
+        // Reserved compile-time API: import __builtin.compile; -> Compile.*
+        // (also available through __builtin.std for convenience).
+        table.RegisterExternalType($"{BuiltinPrefix}.compile.Compile", typeof(CompileBinding));
+        table.RegisterExternalType($"{BuiltinPrefix}.{StdPrefix}.Compile", typeof(CompileBinding));
+
         var assembly = typeof(ObjektRT.Stdlib.System.IO).Assembly;
         foreach (var type in assembly.GetExportedTypes())
         {

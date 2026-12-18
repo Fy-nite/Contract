@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Contract.Compiler.AST;
 
 namespace Contract.Compiler;
@@ -31,6 +32,19 @@ public static class CompiledReferenceLoader
         return new ObjektRT.Core.Conversion.ModelToAstConverter().Convert(wire);
     }
 
+    private sealed class SynthesizedModule
+    {
+        public List<ContractDeclaration> Contracts { get; } = new();
+        public List<StructDeclaration> Structs { get; } = new();
+        public List<EnumDeclaration> Enums { get; } = new();
+    }
+
+    // A parsed ModuleNode is immutable and cached by the driver; the synthesized
+    // declarations derived from it are also identical across compilations, so
+    // compute them once instead of walking every class/member on every keystroke.
+    private static readonly ConditionalWeakTable<ObjektRT.Core.AST.ModuleNode, SynthesizedModule> s_synthesized =
+        new();
+
     /// <summary>
     /// Records the module for static linking and synthesizes Contract declarations
     /// for its types into <paramref name="program"/>. Deduplicates modules by name.
@@ -39,7 +53,215 @@ public static class CompiledReferenceLoader
     {
         if (program.ExternalModules.Any(m => m.Name == module.Name)) return;
         program.ExternalModules.Add(module);
-        SynthesizeExternalDeclarations(module, program);
+
+        var syn = s_synthesized.GetValue(module, BuildSynthesizedModule);
+
+        // Existing declarations in the host program win over synthesized ones
+        // (same dedup rule the uncached path used while adding into `program`).
+        var seenFullNames = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var c in program.Contracts) if (c.FullName != null) seenFullNames.Add(c.FullName);
+        foreach (var s in program.Structs) if (s.FullName != null) seenFullNames.Add(s.FullName);
+        foreach (var e in program.Enums) if (e.FullName != null) seenFullNames.Add(e.FullName);
+
+        foreach (var en in syn.Enums)
+        {
+            if (seenFullNames.Add(en.FullName ?? en.Name))
+                program.Enums.Add(en);
+        }
+        foreach (var contract in syn.Contracts)
+        {
+            if (!seenFullNames.Add(contract.FullName ?? contract.Name)) continue;
+            // Per-compilation analysis state must not leak between reuses.
+            contract.PendingAbstractMethods.Clear();
+            program.Contracts.Add(contract);
+        }
+        foreach (var str in syn.Structs)
+        {
+            if (seenFullNames.Add(str.FullName ?? str.Name))
+                program.Structs.Add(str);
+        }
+    }
+
+    private static SynthesizedModule BuildSynthesizedModule(ObjektRT.Core.AST.ModuleNode module)
+    {
+        var temp = new Program(1, 1);
+        SynthesizeExternalDeclarations(module, temp);
+        var syn = new SynthesizedModule();
+        syn.Contracts.AddRange(temp.Contracts);
+        syn.Structs.AddRange(temp.Structs);
+        syn.Enums.AddRange(temp.Enums);
+        return syn;
+    }
+
+    /// <summary>
+    /// Attributes recovered from a compiled module's type/method metadata.
+    /// Synthetic compiler markers are unpacked: <c>@Attribute</c> marks the
+    /// contract as an attribute type, <c>@Generic(T, ...)</c> restores type
+    /// parameters, <c>@__FieldAttribute</c>/<c>@__ParameterAttribute</c> restore
+    /// field/parameter attribute applications.
+    /// </summary>
+    private sealed class CompiledAttributeSet
+    {
+        public List<AttributeUsage> Usages { get; } = new();
+        public bool IsAttributeType { get; set; }
+        public List<string> GenericParameters { get; } = new();
+        public Dictionary<string, List<AttributeUsage>> FieldAttributes { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, List<AttributeUsage>> ParameterAttributes { get; } = new(StringComparer.OrdinalIgnoreCase);
+    }
+
+    private static (List<string> Positional, Dictionary<string, string> Named) UnpackAttributeArgs(
+        IEnumerable<string> rawTokens)
+    {
+        var tokens = rawTokens.Select(t => t.Trim()).Where(t => t.Length > 0).ToList();
+        var positional = new List<string>();
+        var named = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < tokens.Count; i++)
+        {
+            string tok = tokens[i];
+            if (tok.StartsWith("@", StringComparison.Ordinal) && tok.Length > 1)
+            {
+                int eq = tok.IndexOf('=');
+                if (eq > 1)
+                {
+                    named[tok[1..eq]] = tok[(eq + 1)..];
+                    continue;
+                }
+                string key = tok[1..];
+                if (i + 2 < tokens.Count && tokens[i + 1] == "=")
+                {
+                    named[key] = tokens[i + 2];
+                    i += 2;
+                    continue;
+                }
+            }
+            positional.Add(tok);
+        }
+        return (positional, named);
+    }
+
+    private static string Unquote(string raw)
+    {
+        string s = raw.Trim();
+        if (s.Length >= 2 && s[0] == '"' && s[^1] == '"')
+            s = s[1..^1];
+        return s;
+    }
+
+    private static AttributeArgument MakeTypedArgument(string raw)
+    {
+        string text = raw.Trim();
+        if (text.Length >= 2 && text[0] == '"' && text[^1] == '"')
+        {
+            string inner = text[1..^1];
+            var sb = new System.Text.StringBuilder(inner.Length);
+            for (int i = 0; i < inner.Length; i++)
+            {
+                char c = inner[i];
+                if (c == '\\' && i + 1 < inner.Length)
+                {
+                    char n = inner[++i];
+                    sb.Append(n switch
+                    {
+                        'n' => '\n', 'r' => '\r', 't' => '\t', '\\' => '\\', '"' => '"',
+                        _ => n,
+                    });
+                }
+                else sb.Append(c);
+            }
+            return new AttributeArgument(text, sb.ToString(), "string", 1, 1);
+        }
+        if (text.Equals("true", StringComparison.OrdinalIgnoreCase)
+            || text.Equals("false", StringComparison.OrdinalIgnoreCase))
+            return new AttributeArgument(text, text.Equals("true", StringComparison.OrdinalIgnoreCase), "bool", 1, 1);
+        if (text.Equals("null", StringComparison.OrdinalIgnoreCase))
+            return new AttributeArgument(text, null, "null", 1, 1);
+        if (int.TryParse(text, System.Globalization.NumberStyles.Integer,
+                System.Globalization.CultureInfo.InvariantCulture, out int iv))
+            return new AttributeArgument(text, iv, "int", 1, 1);
+        if (long.TryParse(text, System.Globalization.NumberStyles.Integer,
+                System.Globalization.CultureInfo.InvariantCulture, out long lv))
+            return new AttributeArgument(text, lv, "long", 1, 1);
+        if (double.TryParse(text, System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out double dv))
+            return new AttributeArgument(text, dv, "float", 1, 1);
+        return new AttributeArgument(text, text, "identifier", 1, 1);
+    }
+
+    private static AttributeUsage BuildCompiledUsage(string name, IEnumerable<string> positional,
+        Dictionary<string, string> named, ObjektRT.Core.AST.AttributeNode? sourceNode)
+    {
+        var usage = new AttributeUsage(name.TrimStart('@'), sourceNode?.Location?.Line ?? 1,
+            sourceNode?.Location?.Column ?? 1)
+        {
+            SourceFile = null,
+        };
+        foreach (var raw in positional)
+        {
+            string t = raw.Trim();
+            if (t.Length == 0) continue;
+            usage.Arguments.Add(t);
+            usage.TypedArguments.Add(MakeTypedArgument(t));
+        }
+        foreach (var (key, value) in named)
+        {
+            usage.NamedArguments[key] = value;
+            usage.TypedNamedArguments[key] = MakeTypedArgument(value);
+        }
+        return usage;
+    }
+
+    private static CompiledAttributeSet ReadCompiledAttributeSet(
+        IEnumerable<ObjektRT.Core.AST.AttributeNode> nodes)
+    {
+        var set = new CompiledAttributeSet();
+        foreach (var node in nodes)
+        {
+            var (positional, named) = UnpackAttributeArgs(node.Arguments);
+            string name = node.Name.TrimStart('@');
+            if (name.Equals("Attribute", StringComparison.OrdinalIgnoreCase))
+            {
+                set.IsAttributeType = true;
+                continue;
+            }
+            if (name.Equals("Generic", StringComparison.OrdinalIgnoreCase))
+            {
+                foreach (var p in positional)
+                    set.GenericParameters.Add(Unquote(p));
+                continue;
+            }
+            if (name.Equals("__FieldAttribute", StringComparison.OrdinalIgnoreCase) && positional.Count >= 2)
+            {
+                string fieldName = Unquote(positional[0]);
+                string attrName = Unquote(positional[1]);
+                var usage = BuildCompiledUsage(attrName, positional.Skip(2), named, node);
+                if (!set.FieldAttributes.TryGetValue(fieldName, out var list))
+                    set.FieldAttributes[fieldName] = list = new();
+                list.Add(usage);
+                continue;
+            }
+            if (name.Equals("__ParameterAttribute", StringComparison.OrdinalIgnoreCase) && positional.Count >= 3)
+            {
+                string paramName = Unquote(positional[1]);
+                string attrName = Unquote(positional[2]);
+                var usage = BuildCompiledUsage(attrName, positional.Skip(3), named, node);
+                if (!set.ParameterAttributes.TryGetValue(paramName, out var list))
+                    set.ParameterAttributes[paramName] = list = new();
+                list.Add(usage);
+                continue;
+            }
+            set.Usages.Add(BuildCompiledUsage(name, positional, named, node));
+        }
+        return set;
+    }
+
+    private static void AttachParameterAttributes(IEnumerable<Parameter> parameters,
+        CompiledAttributeSet attrSet)
+    {
+        foreach (var p in parameters)
+        {
+            if (attrSet.ParameterAttributes.TryGetValue(p.Name, out var attrs))
+                p.Attributes.AddRange(attrs);
+        }
     }
 
     /// <summary>
@@ -81,6 +303,8 @@ public static class CompiledReferenceLoader
                 && cls.Fields.All(f => f.IsStatic && f.FieldType.Name == "int32"))
             {
                 var enumDecl = new EnumDeclaration(shortName, 1, 1) { Namespace = ns, IsExternal = true };
+                var enumAttrs = ReadCompiledAttributeSet(cls.Attributes);
+                enumDecl.Attributes.AddRange(enumAttrs.Usages);
                 foreach (var f in cls.Fields)
                     enumDecl.Members.Add(f.Name);
                 // Skip if this enum type was already synthesized from another module.
@@ -91,6 +315,9 @@ public static class CompiledReferenceLoader
 
             var contract = new ContractDeclaration(shortName, 1, 1) { Namespace = ns, IsExternal = true };
             contract.BaseTypeName = cls.BaseTypes.Count > 0 ? cls.BaseTypes[0] : null;
+            var attrSet = ReadCompiledAttributeSet(cls.Attributes);
+            contract.IsAttributeType = attrSet.IsAttributeType;
+            contract.Attributes.AddRange(attrSet.Usages);
 
             // Detect IL-level ShadowBinding (compile-time)
             foreach (var attr in cls.Attributes)
@@ -120,17 +347,39 @@ public static class CompiledReferenceLoader
                     clrType = namedType;
                 else
                 {
-                    foreach (var raw in attr.Arguments)
+                    // Both encodings occur in the wild: "@Type=Value" as one
+                    // string, and the tokenized "@Type", "=", "Value" triple
+                    // (the binary attribute conversion splits named args on
+                    // '='). Treating the bare "=" token as the value was the
+                    // bug — every facade call site dispatched to type "=".
+                    var argList = attr.Arguments.Select(raw =>
                     {
-                        string arg = raw.Trim();
-                        if (arg.Length >= 2 && arg[0] == '"' && arg[^1] == '"') arg = arg[1..^1];
+                        string v = raw.Trim();
+                        if (v.Length >= 2 && v[0] == '"' && v[^1] == '"') v = v[1..^1];
+                        return v;
+                    }).ToList();
+
+                    for (int ai = 0; ai < argList.Count; ai++)
+                    {
+                        var arg = argList[ai];
                         if (arg.StartsWith("@Type=", StringComparison.OrdinalIgnoreCase))
                         {
                             clrType = arg["@Type=".Length..];
                             break;
                         }
-                        if (!arg.StartsWith("@", StringComparison.Ordinal) && clrType == null)
+                        if (arg.Equals("@Type", StringComparison.OrdinalIgnoreCase)
+                            && ai + 2 < argList.Count
+                            && argList[ai + 1] == "=")
+                        {
+                            clrType = argList[ai + 2];
+                            break;
+                        }
+                        if (!arg.StartsWith("@", StringComparison.Ordinal)
+                            && arg != "="
+                            && clrType == null)
+                        {
                             clrType = arg;
+                        }
                     }
                 }
                 if (!string.IsNullOrEmpty(clrType))
@@ -147,19 +396,33 @@ public static class CompiledReferenceLoader
             // parameter names back so the analyzer can (a) treat its members'
             // bare parameter references as in-scope and (b) register the type as
             // generic with the right arity.
-            foreach (var tp in ComputeGenericParameters(module, cls, declaredTypeNames))
-                contract.TypeParameters.Add(tp);
+            if (attrSet.GenericParameters.Count > 0)
+            {
+                foreach (var tp in attrSet.GenericParameters)
+                    contract.TypeParameters.Add(tp);
+            }
+            else
+            {
+                foreach (var tp in ComputeGenericParameters(module, cls, declaredTypeNames))
+                    contract.TypeParameters.Add(tp);
+            }
 
             foreach (var f in cls.Fields)
             {
-                contract.Fields.Add(new StructField(f.Name, TypeDescriptor.Parse(WireToLanguageType(f.FieldType.Name)), 1, 1)
+                var synthesizedField = new StructField(f.Name,
+                    TypeDescriptor.Parse(WireToLanguageType(f.FieldType.Name)), 1, 1)
                 {
                     IsStatic = f.IsStatic,
-                });
+                };
+                if (attrSet.FieldAttributes.TryGetValue(f.Name, out var fieldAttrs))
+                    synthesizedField.Attributes.AddRange(fieldAttrs);
+                contract.Fields.Add(synthesizedField);
             }
             foreach (var ctor in cls.Constructors)
             {
                 var c = new ConstructorDeclaration(1, 1);
+                var ctorAttrs = ReadCompiledAttributeSet(ctor.Attributes);
+                c.Attributes.AddRange(ctorAttrs.Usages);
                 foreach (var p in ctor.Parameters)
                 {
                     // Instance methods carry an implicit `this` as the first
@@ -172,6 +435,7 @@ public static class CompiledReferenceLoader
                         continue;
                     c.Parameters.Add(new Parameter(p.Name, TypeDescriptor.Parse(WireToLanguageType(p.ParameterType.Name)), 1, 1));
                 }
+                AttachParameterAttributes(c.Parameters, ctorAttrs);
                 contract.Constructors.Add(c);
             }
             foreach (var m in cls.Methods)
@@ -184,6 +448,8 @@ public static class CompiledReferenceLoader
                     ReturnType = TypeDescriptor.Parse(WireToLanguageType(m.ReturnType.Name)),
                     Access = Contract.Compiler.AST.AccessModifier.Public,
                 };
+                var methodAttrs = ReadCompiledAttributeSet(m.Attributes);
+                fd.Attributes.AddRange(methodAttrs.Usages);
                 bool isInstance = !m.IsStatic;
                 foreach (var p in m.Parameters)
                 {
@@ -197,6 +463,7 @@ public static class CompiledReferenceLoader
                         continue;
                     fd.Parameters.Add(new Parameter(p.Name, TypeDescriptor.Parse(WireToLanguageType(p.ParameterType.Name)), 1, 1));
                 }
+                AttachParameterAttributes(fd.Parameters, methodAttrs);
                 contract.Members.Add(fd);
             }
             // Skip if this contract was already synthesized from another module.
@@ -208,8 +475,16 @@ public static class CompiledReferenceLoader
         {
             var (ns, shortName) = SplitQualifiedName(str.Name);
             var structDecl = new StructDeclaration(shortName, 1, 1) { Namespace = ns, IsExternal = true };
+            var structAttrs = ReadCompiledAttributeSet(str.Attributes);
+            structDecl.Attributes.AddRange(structAttrs.Usages);
             foreach (var f in str.Fields)
-                structDecl.Fields.Add(new StructField(f.Name, TypeDescriptor.Parse(WireToLanguageType(f.FieldType.Name)), 1, 1));
+            {
+                var synthesizedField = new StructField(f.Name,
+                    TypeDescriptor.Parse(WireToLanguageType(f.FieldType.Name)), 1, 1);
+                if (structAttrs.FieldAttributes.TryGetValue(f.Name, out var fieldAttrs))
+                    synthesizedField.Attributes.AddRange(fieldAttrs);
+                structDecl.Fields.Add(synthesizedField);
+            }
             // Skip if this struct was already synthesized from another module.
             if (seenFullNames.Add(str.Name))
                 program.Structs.Add(structDecl);

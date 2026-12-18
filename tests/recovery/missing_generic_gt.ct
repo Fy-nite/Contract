@@ -1,0 +1,9 @@
+Contract T {
+    static fn Main() {
+        var x: List<int = null;
+        var y = 2;
+        var z = 3;
+    }
+}
+
+// EXPECT-ERROR: 3:24

@@ -6,6 +6,21 @@ Contract is a statically-typed programming language. It features a clean syntax 
 
 Source files use the `.ct` extension and are UTF-8 encoded.
 
+## Two Styles: Procedural / OOP and Functional
+
+Contract supports a procedural/OOP style (C#-like: `var`, loops, `switch`,
+`Contract` classes, inheritance) and a functional style (F#-like: `let`,
+lambdas, `|>`, `match` expressions, sum types, `Option`/`Result`) in the same
+file, project and runtime. There is no interop boundary between them: a
+lambda is an ordinary value, and a functional helper is an ordinary function.
+
+Both columns are first-class; pick per function and keep the layers clean.
+See [STYLE_GUIDE.md](STYLE_GUIDE.md) for the full comparison table, the
+"functional core, procedural shell" rule of thumb, mixing conventions, and
+notes on closure capture, pipes and performance. `libs/ContractStdlib` is the
+reference for the functional style; `examples/` and `docs/tutorials/` show
+both.
+
 ## Basic Syntax
 
 ### Hello World
@@ -51,8 +66,10 @@ Contract Program {
 | `enum` | Declares an enum (named int constants) |
 | `namespace` | Declares a Java-style package for the file |
 
-`var` is an alias of `let` — both declare variables, and mutability is decided
-by usage (assignment through the binding).
+`var` declares a mutable binding (reassignment allowed). `let` declares an
+immutable binding (reassignment is a compile error); a contract-scope `let`
+with a foldable initializer is a compile-time constant. See
+[Variables](#variables) and [STYLE_GUIDE.md](STYLE_GUIDE.md).
 
 ## Contracts
 
@@ -403,13 +420,20 @@ fn sayHello() {
 
 ### Mutable Variables (`var`)
 
+A `var` binding can be reassigned (`=`, `+=`, ...). An uninitialized `var`
+starts at the zero value of its type.
+
 ```ct
 var x: int = 5;
 var name: string = "Alice";
-var uninitialized: int; // Optional initialization
+var uninitialized: int; // starts at 0
 ```
 
 ### Immutable Variables (`let`)
+
+A `let` binding cannot be reassigned; writing to it is a compile error
+(`Cannot assign to 'let' variable ... Use 'var' instead.`). Use `let` by
+default and `var` only when the value changes.
 
 ```ct
 let pi: double = 3.14159;
@@ -984,6 +1008,8 @@ Contract Program {
 | `Reflect.MethodVirtual(type, method)` / `MethodOverride` / `MethodAbstract` | `bool` — IR method flags |
 | `Reflect.MethodBase(type, method)` | `string` — root of an override chain (`Type.Method`), or `""` |
 | `Reflect.MethodAttributes(type, method)` | `string[]` — `"Name(arg, ...)"` |
+| `Reflect.FieldAttributes(type, field)` | `string[]` — `"Name(arg, ...)"` |
+| `Reflect.ParameterAttributes(type, method, index)` | `string[]` — `"Name(arg, ...)"` (IR parameter index) |
 | `Reflect.FieldType(type, field)` | `string` — `"int32"`, ... |
 | `Reflect.FieldStatic(type, field)` | `bool` |
 | `Reflect.FieldDeclaringType(type, field)` | `string` — the type that declares it |
@@ -1040,6 +1066,90 @@ for (; i < 10;) {
     i = i + 1;
 }
 ```
+
+### Iteration (`for x in xs` / `for x : xs`)
+
+The `in` and `:` spellings are the same loop (like C#'s `foreach`): the
+compiler picks an iteration protocol from the collection's static type.
+
+```ct
+for (item in list) { IO.Println(item); }
+for (item : list) { IO.Println(item); }   // identical
+```
+
+Supported iterables:
+
+- **Arrays** — elements in index order.
+- **Strings** — characters as 1-character strings (`for (c in "hi")` yields `"h"`, `"i"`).
+- **`List<T>`** — elements in index order.
+- **`Dict<K, V>`** — `KeyValuePair<K, V>` elements (see pair form below).
+- **`Range` values** — see below.
+- **Any contract implementing the enumerator pattern** (below).
+
+#### The enumerator pattern
+
+A contract is iterable when it has `GetEnumerator()` returning a contract
+with `MoveNext() -> bool` and `Current()` — the same protocol .NET's
+`foreach` uses. No interface declaration is needed; the compiler resolves
+the three methods (through base chains) and infers the element type from
+`Current()`'s return type, substituting generic type parameters:
+
+```ct
+Contract BagEnum<T> {
+    private items: T[];
+    private idx: int;
+    constructor(items: T[]) { this.items = items; this.idx = 0 - 1; }
+    fn MoveNext() -> bool {
+        this.idx = this.idx + 1;
+        return this.idx < this.items.Count;
+    }
+    fn Current() -> T { return this.items[this.idx]; }
+}
+
+Contract Bag<T> {
+    private items: T[];
+    constructor(items: T[]) { this.items = items; }
+    fn GetEnumerator() -> BagEnum<T> { return new BagEnum<T>(this.items); }
+}
+
+var bag: Bag<string> = new Bag<string>(["x", "y"]);
+for (s in bag) { IO.Println(s); }
+```
+
+`break`/`continue` work as usual; each loop execution (and each nested
+loop) gets a fresh enumerator.
+
+#### Pair form and `KeyValuePair<K, V>`
+
+`Dict<K, V>` enumerates `KeyValuePair<K, V>` values (a prelude contract
+with `Key` and `Value` fields). The single-variable form binds the pair,
+the pair form unpacks it:
+
+```ct
+for (p in scores) { IO.Println(p.Key + "=" + Convert.ToString(p.Value)); }
+for (k, v in scores) { IO.Println(k + "=" + Convert.ToString(v)); }
+```
+
+The pair form works over any enumerable whose elements have `Key` and
+`Value` fields.
+
+#### Ranges are values
+
+`a..b` (end-exclusive), `a..=b` (inclusive) and `a..b by step` produce a
+`Range` value — usable anywhere, not just in a loop header. `Range` is a
+prelude contract with fields `Start`, `End`, `Inclusive`, `Step`, an int
+indexer (`r[i]` is `Start + i * Step`), and `Count()`/`ToArray()`:
+
+```ct
+let span: Range = 2..5;
+for (i in span) { IO.Print(i); }          // 234
+IO.Println(span.Count());                 // 3
+let evens: int[] = (0..10 by 2).ToArray();
+```
+
+Step direction is inferred from the bounds when no `by` step is given
+(`5..1` counts down). A user contract named `Range` or `KeyValuePair`
+shadows the prelude type.
 
 ### Break and Continue
 
@@ -1264,12 +1374,17 @@ var value: int = add(5, 3);
 
 ## Functional Programming
 
+See [STYLE_GUIDE.md](STYLE_GUIDE.md) for how the functional style relates to
+the procedural/OOP style, when to choose each, and the functional standard
+library (`List.Map/Filter/Reduce`, `Option<T>`, `Result<T, E>`, `Enumerable`).
+
 ### Lambda Functions
 
 ```ct
-let inc: Int = fun x -> x + 1;
-let double: Int = fun x -> x * 2;
-let add: Int = fun x y -> x + y;   // multiple parameters
+let inc = fun x -> x + 1;
+let double = fun x -> x * 2;
+let add = fun x y -> x + y;        // multiple parameters
+let typed = fun (x: int) -> x * 2; // typed parameter
 ```
 
 ### Function Types
@@ -1445,8 +1560,8 @@ Contract Program {
     }
 
     static fn Main() {
-        let inc: Int = fun x -> x + 1;
-        let val: Int = 10 |> inc;
+        let inc = fun x -> x + 1;
+        let val: int = 10 |> inc;
         IO.Println(val);      // 11
 
         let result: int = 5 |> square;
@@ -2142,9 +2257,12 @@ ccl --test                          # run the compiler test suite
 
 ### Runtime Error Reporting
 
-The compiler embeds `// #line N:C "source"` directives into the IR, and the
-runtime reports failures with the error kind, the failing instruction (opcode
-+ program counter), the original source line with a caret, and a call stack.
+The compiler embeds `// #line N:C file "path" "source"` directives into the IR
+(the older `// #line N:C "source"` form is still accepted), and the runtime
+reports failures with the error kind, the failing instruction (opcode +
+program counter), the original source line with a caret, and a call stack.
+The source file path also lets the debug adapter map breakpoints and call
+stacks back to the right file in multi-file programs.
 Output is colourised when stderr is a terminal (`NO_COLOR` disables it).
 
 ```text

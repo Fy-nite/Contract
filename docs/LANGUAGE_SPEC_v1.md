@@ -1,5 +1,10 @@
 # Contract language — Version 1 (v1) specification
 
+> **Historical document.** This describes the original v1 prototype (the old
+> C compiler and CIL1 bytecode), not the current implementation. For the
+> current language see [CONTRACT_LANGUAGE.md](CONTRACT_LANGUAGE.md) and
+> [STYLE_GUIDE.md](STYLE_GUIDE.md).
+
 Status: draft — this document defines the intended v1 language surface, a
 formal grammar (EBNF), lexical rules, the intermediate language (IL) /
 bytecode format emitted by the reference compiler, and the VM semantics.

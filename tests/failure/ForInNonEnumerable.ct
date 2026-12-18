@@ -1,0 +1,17 @@
+import __builtin.std;
+
+// A contract with no GetEnumerator() cannot be iterated: for-in reports
+// the missing enumerator protocol instead of iterating it by name-matching.
+
+Contract NotEnumerable {
+    private x: int;
+    constructor(v: int) { this.x = v; }
+    fn Get() -> int { return this.x; }
+}
+
+Contract Program {
+    static fn Main() {
+        var n: NotEnumerable = new NotEnumerable(1);
+        for (i in n) { IO.Println(i); }
+    }
+}

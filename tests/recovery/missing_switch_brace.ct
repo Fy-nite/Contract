@@ -1,0 +1,15 @@
+Contract T {
+    static fn Main() {
+        var x = 1;
+        switch (x) {
+            case 1: var a = 1;
+            case 2: var b = 2;
+        // missing switch closing brace
+        var y = 3;
+    }
+    static fn Other() {
+        var z = 4;
+    }
+}
+
+// EXPECT-ERROR: 9:6

@@ -35,13 +35,19 @@ namespace Contract.Compiler.Parsing
         /// <summary>Length of the token text in characters. End position (exclusive) is Column + Length.</summary>
         public int Length { get; }
 
-        public Token(TokenType type, string text, int line, int column, int length = 0)
+        /// <summary>True when the lexer already diagnosed this token as malformed
+        /// (e.g. unterminated string); parsers can skip secondary missing-token
+        /// errors caused by it.</summary>
+        public bool HasError { get; }
+
+        public Token(TokenType type, string text, int line, int column, int length = 0, bool hasError = false)
         {
             Type = type;
             Text = text;
             Line = line;
             Column = column;
             Length = length;
+            HasError = hasError;
         }
 
         /// <summary>Column (1-based) of the first character AFTER this token, i.e. start + length.</summary>

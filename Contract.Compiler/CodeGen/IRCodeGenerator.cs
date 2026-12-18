@@ -18,11 +18,22 @@ public class IRCodeGenerator
 {
     private readonly DiagnosticBag _diagnostics;
     private IRBuilder? _builder;
-    private string[] _sourceLines = null!;
+    private string? _currentSourceFile;
+    private readonly Dictionary<string, string[]> _sourceLinesByFile = new(StringComparer.OrdinalIgnoreCase);
     private bool _lastIsReturn = false;
     private int _lambdaCounter = 0;
+    private int _lambdaCacheCounter = 0;
     private int _closureCounter = 0;
     private int _displayCounter = 0;
+    // Active enclosing class: non-capturing lambda cache fields are declared
+    // on the class that hosts the method evaluating the lambda.
+    private ClassBuilder? _currentClassBuilder;
+    private string? _currentClassWireName;
+    private bool _currentClassIsGeneric;
+    // Contracts that are generic definitions (name and full name); lambdas
+    // inside them are not cached because the class is materialized per
+    // instantiation.
+    private readonly HashSet<string> _genericContractNames = new(StringComparer.OrdinalIgnoreCase);
     private Dictionary<string, LambdaInfo> _lambdaVariableMap = new();
     private readonly Dictionary<string, LambdaInfo> _lambdaInfos = new();
     private Program? _program;
@@ -97,6 +108,10 @@ public class IRCodeGenerator
         public List<TypeDescriptor> ParamTypes = new();
         public TypeDescriptor ReturnType = new TypeDescriptor.Named("int");
         public bool HasCaptures => ClosureClass != null;
+        // Non-capturing lambdas are cached in a static field per evaluation
+        // site so repeated evaluation returns the same delegate instance.
+        public string? CacheFieldName;
+        public string? CacheDeclaringType;
     }
 
     public IRCodeGenerator(DiagnosticBag diagnostics)
@@ -143,7 +158,7 @@ public class IRCodeGenerator
     public void Generate(Program program)
     {
         _program = program;
-        _sourceLines = _diagnostics.SourceCode?.Split('\n') ?? Array.Empty<string>();
+        _sourceLinesByFile.Clear();
         _builder = new IRBuilder(program.Contracts.Count > 0 ? program.Contracts[0].Name : "Program");
 
         // Index every declared type by its fully-qualified wire name for
@@ -158,6 +173,7 @@ public class IRCodeGenerator
         // Record every generic contract's type parameters up front so call
         // sites (including Program.Main in the Global class) can resolve the
         // materialized names regardless of generation order.
+        _genericContractNames.Clear();
         foreach (var c in program.Contracts)
         {
             if (c.IsGeneric)
@@ -166,6 +182,8 @@ public class IRCodeGenerator
                 _contractTypeParams[c.Name] = paramsSet;
                 if (c.FullName != c.Name)
                     _contractTypeParams[c.FullName] = paramsSet;
+                _genericContractNames.Add(c.Name);
+                _genericContractNames.Add(c.FullName);
             }
         }
 
@@ -192,6 +210,7 @@ public class IRCodeGenerator
             foreach (var field in structDecl.Fields)
             {
                 structBuilder.Field(field.Name, MapType(field.Type));
+                EmitFieldAttributes(structBuilder, field);
             }
             structBuilder.EndStruct();
         }
@@ -327,11 +346,12 @@ public class IRCodeGenerator
             {
                 var fieldBuilder = classBuilder.Field(field.Name, MapType(field.Type));
                 if (field.IsStatic) fieldBuilder.Static();
+                EmitFieldAttributes(classBuilder, field);
             }
 
             foreach (var ctor in cls.Constructors)
             {
-                GenerateConstructor(classBuilder, ctor, cls.Name);
+                GenerateConstructor(classBuilder, ctor, cls.Name, cls.FullName, cls.IsGeneric);
             }
 
             foreach (var member in cls.Members)
@@ -350,7 +370,7 @@ public class IRCodeGenerator
                     // ClrImport call sites still dispatch to the CLR type via
                     // _clrImports, never to these bodies.
                     if (cls.NativeBindingName == null)
-                        GenerateFunction(classBuilder, func);
+                        GenerateFunction(classBuilder, func, cls.FullName, cls.IsGeneric);
                 }
                 else if (member is StructDeclaration structDecl)
                 {
@@ -362,6 +382,7 @@ public class IRCodeGenerator
                     foreach (var field in structDecl.Fields)
                     {
                         structBuilder.Field(field.Name, MapType(field.Type));
+                        EmitFieldAttributes(structBuilder, field);
                     }
                     structBuilder.EndStruct();
                 }
@@ -391,7 +412,7 @@ public class IRCodeGenerator
                     if (target == cls.FullName || target == cls.Name)
                     {
                         foreach (var extFunc in ext.Methods)
-                            GenerateFunction(classBuilder, extFunc);
+                            GenerateFunction(classBuilder, extFunc, cls.FullName, cls.IsGeneric);
                     }
                 }
             }
@@ -417,7 +438,7 @@ public class IRCodeGenerator
                 if (hostedByContract) continue;
                 var extClass = _builder.Class(target);
                 foreach (var extFunc in ext.Methods)
-                    GenerateFunction(extClass, extFunc);
+                    GenerateFunction(extClass, extFunc, target);
                 extClass.EndClass();
             }
         }
@@ -430,14 +451,23 @@ public class IRCodeGenerator
             // so nested lambdas (a lambda inside a lambda, e.g. inside a
             // Host.Run callback) grow the list while we walk it.
             for (int i = 0; i < program.Functions.Count; i++)
-                GenerateFunction(globalClass, program.Functions[i]);
+                GenerateFunction(globalClass, program.Functions[i], "Global");
             globalClass.EndClass();
         }
     }
 
-    private void GenerateFunction(ClassBuilder cb, FunctionDeclaration func)
+    private void GenerateFunction(ClassBuilder cb, FunctionDeclaration func, string classWireName, bool classIsGeneric = false)
     {
         _lastIsReturn = false;
+        var savedClassBuilder = _currentClassBuilder;
+        var savedClassWireName = _currentClassWireName;
+        var savedClassIsGeneric = _currentClassIsGeneric;
+        var savedSourceFile = _currentSourceFile;
+        _currentClassBuilder = cb;
+        _currentClassWireName = classWireName;
+        _currentClassIsGeneric = classIsGeneric
+            || (func.ContractName != null && _genericContractNames.Contains(func.ContractName));
+        if (!string.IsNullOrEmpty(func.SourceFile)) _currentSourceFile = func.SourceFile;
         _functionTypedParams = new();
         _functionTypedLocals = new();
         _declaredLocals.Clear();
@@ -550,6 +580,7 @@ public class IRCodeGenerator
             mb.Parameter(p.Name, MapType(p.Type));
             paramMap[p.Name] = i + paramOffset;
             _variableTypes[p.Name] = p.Type;
+            EmitParameterAttributes(mb, i + paramOffset, p);
         }
 
         var savedThisIndex = _thisArgIndex;
@@ -681,6 +712,10 @@ public class IRCodeGenerator
         _currentMethodReturnType = savedReturnType;
         _currentFnTypeParams = savedFnTypeParams;
         _currentTypeParams = savedTypeParams;
+        _currentClassBuilder = savedClassBuilder;
+        _currentClassWireName = savedClassWireName;
+        _currentClassIsGeneric = savedClassIsGeneric;
+        _currentSourceFile = savedSourceFile;
     }
 
     /// <summary>True when 'name' resolves to a (non-static) field of the current
@@ -767,6 +802,21 @@ public class IRCodeGenerator
         return new FieldReference(new TypeRef(declaring), name, fieldType);
     }
 
+    /// <summary>
+    /// The static singleton reference for a type-rooted instance access: the
+    /// contract's own static <c>Instance</c> field, keyed by its declaring
+    /// type. Returns false when the contract has no such static field.
+    /// </summary>
+    private bool TryGetStaticInstanceReference(string contractName, out FieldReference reference)
+    {
+        reference = null!;
+        var declaring = FieldDeclaringTypeName(contractName, "Instance", staticOnly: true);
+        if (declaring == null) return false;
+        var fieldType = FindFieldType(declaring, "Instance");
+        reference = new FieldReference(new TypeRef(declaring), "Instance", fieldType);
+        return true;
+    }
+
     /// <summary>The zero-based index of an enum member, or -1 when not an enum member.</summary>
     private int FindEnumMemberIndex(string enumName, string member)
     {
@@ -843,12 +893,12 @@ public class IRCodeGenerator
                     return ResolveTypeName(ret.Name);
                 if (call.Symbol is ExternalMethod em)
                 {
-                    var retType = em.Info.ReturnType;
-                    if (retType == typeof(string)) return "string";
-                    if (retType == typeof(int)) return "int";
-                    if (retType == typeof(bool)) return "bool";
-                    if (retType == typeof(double)) return "double";
-                    if (retType == typeof(object)) return "object";
+                    var retType = em.ReturnType;
+                    if (retType.Is("System.String")) return "string";
+                    if (retType.Is("System.Int32")) return "int";
+                    if (retType.Is("System.Boolean")) return "bool";
+                    if (retType.Is("System.Double")) return "double";
+                    if (retType.Is("System.Object")) return "object";
                     return retType.Name;
                 }
                 break;
@@ -880,7 +930,7 @@ public class IRCodeGenerator
             case CallExpression call:
                 if (call.Symbol is FunctionDeclaration arrFn && arrFn.ReturnType is TypeDescriptor.ArrayOf)
                     return true;
-                if (call.Symbol is ExternalMethod arrEm && arrEm.Info.ReturnType != null && arrEm.Info.ReturnType.IsArray)
+                if (call.Symbol is ExternalMethod arrEm && arrEm.ReturnType.IsArray)
                     return true;
                 return false;
             default:
@@ -1224,9 +1274,17 @@ public class IRCodeGenerator
         return TypeRef.Int32;
     }
 
-    private void GenerateConstructor(ClassBuilder cb, ConstructorDeclaration ctor, string contractName)
+    private void GenerateConstructor(ClassBuilder cb, ConstructorDeclaration ctor, string contractName, string classWireName, bool classIsGeneric = false)
     {
         _lastIsReturn = false;
+        var savedClassBuilder = _currentClassBuilder;
+        var savedClassWireName = _currentClassWireName;
+        var savedClassIsGeneric = _currentClassIsGeneric;
+        var savedSourceFile = _currentSourceFile;
+        _currentClassBuilder = cb;
+        _currentClassWireName = classWireName;
+        _currentClassIsGeneric = classIsGeneric;
+        if (!string.IsNullOrEmpty(ctor.SourceFile)) _currentSourceFile = ctor.SourceFile;
 
         var savedVariableTypes = _variableTypes;
         var savedThisIndex = _thisArgIndex;
@@ -1268,6 +1326,7 @@ public class IRCodeGenerator
             mb.Parameter(p.Name, MapType(p.Type));
             paramMap[p.Name] = i + 1;
             _variableTypes[p.Name] = p.Type;
+            EmitParameterAttributes(mb, i + 1, p);
         }
 
         var ib = mb.Body();
@@ -1369,6 +1428,10 @@ public class IRCodeGenerator
         _closureIsArg = savedClosureIsArg;
         _closureLocalName = savedClosureLocal;
         _currentMethodReturnType = savedCtorReturnType;
+        _currentClassBuilder = savedClassBuilder;
+        _currentClassWireName = savedClassWireName;
+        _currentClassIsGeneric = savedClassIsGeneric;
+        _currentSourceFile = savedSourceFile;
     }
 
     private LambdaInfo GenerateLambda(LambdaExpression lambda, Dictionary<string, int> enclosingParamMap)
@@ -1425,6 +1488,7 @@ public class IRCodeGenerator
         {
             IsStatic = true,
             ContractName = _currentContractName,
+            SourceFile = _currentSourceFile,
         };
         if (info.HasCaptures)
             func.Parameters.Add(new Parameter("__closure", TypeDescriptor.Parse("object"), lambda.Line, lambda.Column));
@@ -1506,7 +1570,7 @@ public class IRCodeGenerator
             case Contract.Compiler.AST.ForInStatement fi:
                 CollectHoistInfoExpr(fi.Iterable, locals, lambdas);
                 locals[fi.Variable] = fi.ResolvedElementType ?? TypeDescriptor.Empty;
-                if (fi.ValueVariable != null) locals[fi.ValueVariable] = TypeDescriptor.Empty;
+                if (fi.ValueVariable != null) locals[fi.ValueVariable] = fi.ResolvedValueType ?? TypeDescriptor.Empty;
                 CollectHoistInfo(fi.Body, locals, lambdas);
                 break;
             case Contract.Compiler.AST.BreakStatement:
@@ -1738,6 +1802,43 @@ public class IRCodeGenerator
 
         if (!info.HasCaptures)
         {
+            // Cache a non-capturing lambda in a static field on the host class:
+            // the delegate's target is constant and it has no closure, so one
+            // instance serves every evaluation of this site (instead of
+            // allocating a new Delegate object each time, e.g. per List.Map
+            // call inside a loop). Generic contracts are skipped: their class
+            // is materialized per instantiation.
+            if (_currentClassBuilder != null && _currentClassWireName != null && !_currentClassIsGeneric)
+            {
+                if (info.CacheFieldName == null)
+                {
+                    info.CacheFieldName = $"__lambda_cache_{_lambdaCacheCounter++}";
+                    info.CacheDeclaringType = _currentClassWireName;
+                    _currentClassBuilder.Field(info.CacheFieldName, new TypeRef(DelegateClassName)).Static();
+                }
+                var cacheField = new FieldReference(
+                    new TypeRef(info.CacheDeclaringType!),
+                    info.CacheFieldName,
+                    new TypeRef(DelegateClassName));
+                // ldsfld cache; dup; brfalse create; (leave cached) ; create: pop
+                // the Nil slot; newobj Delegate; set target; stash copy; leave one.
+                ib.Ldsfld(cacheField);
+                ib.Dup();
+                ib.If("stack",
+                    thenBlock: _ => { },
+                    elseBlock: els =>
+                    {
+                        els.Pop();
+                        els.Newobj(new TypeRef(DelegateClassName));
+                        els.Dup();
+                        els.Ldstr($"Global.{info.Name}");
+                        els.Stfld(new FieldReference(new TypeRef(DelegateClassName), DelegateTargetField, TypeRef.String));
+                        els.Dup();
+                        els.Stsfld(cacheField);
+                    });
+                return;
+            }
+
             ib.Newobj(new TypeRef(DelegateClassName));
             ib.Dup();
             ib.Ldstr($"Global.{info.Name}");
@@ -1808,7 +1909,7 @@ public class IRCodeGenerator
     private void GenerateStatement(InstructionBuilder ib, Contract.Compiler.AST.Statement stmt, Dictionary<string, int> paramMap)
     {
         string? source = GetSourceLine(stmt.Line);
-        ib.SetLocation(stmt.Line, stmt.Column, source);
+        ib.SetLocation(stmt.Line, stmt.Column, source, _currentSourceFile);
         _lastIsReturn = false;
 
         switch (stmt)
@@ -2091,7 +2192,7 @@ public class IRCodeGenerator
     private void EmitInlineIl(InstructionBuilder ib, Contract.Compiler.AST.InlineIlStatement il)
     {
         string? source = GetSourceLine(il.Line);
-        ib.SetLocation(il.Line, il.Column, source);
+        ib.SetLocation(il.Line, il.Column, source, _currentSourceFile);
 
         // Split on semicolons and newlines to get individual instructions
         var parts = il.IlText.Split(new[] { ';', '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries);
@@ -2174,7 +2275,7 @@ public class IRCodeGenerator
     private void GenerateExpression(InstructionBuilder ib, Expression expr, Dictionary<string, int> paramMap)
     {
         string? source = GetSourceLine(expr.Line);
-        ib.SetLocation(expr.Line, expr.Column, source);
+        ib.SetLocation(expr.Line, expr.Column, source, _currentSourceFile);
 
         switch (expr)
         {
@@ -2276,6 +2377,15 @@ public class IRCodeGenerator
                     ib.Ldstr(asTypeName);
                     ib.Call(new MethodReference(new TypeRef("TypeHelper"), "CastOrNull", TypeRef.Object, new List<TypeRef> { TypeRef.Object, TypeRef.String }));
                 }
+                else if (_clrImports.ContainsKey(asTypeName))
+                {
+                    // ClrImport target: the external type has no module type
+                    // record for isinst to test against (the interpreter's
+                    // isinst yields a 0/1 flag, not the object), so the cast
+                    // passes the value through unchanged — member calls on it
+                    // dispatch to the CLR type through the native resolver,
+                    // which is where a mismatch actually surfaces.
+                }
                 else
                 {
                     ib.Isinst(asTypeName);
@@ -2306,10 +2416,30 @@ public class IRCodeGenerator
                     {
                         // Load the object and access the member
                         then.Ldloc(saTemp);
-                        // Determine the field type
                         string saTypeName = ResolveExpressionObjectType(safeExpr.Object);
-                        var saFieldType = FindFieldType(saTypeName, safeExpr.Property);
-                        then.Ldfld(new FieldReference(new TypeRef(saTypeName), safeExpr.Property, saFieldType));
+                        if (_clrImports.TryGetValue(saTypeName, out var clrSafeTarget))
+                        {
+                            // ClrImport instance facade field → a CLR instance
+                            // property/field on the external object, exactly like
+                            // the plain member-access path below. ldfld cannot
+                            // resolve: external types carry no field records in
+                            // this module, so the VM fails the load with
+                            // "Unresolved field '<Type>.<member>'".
+                            then.Call(new MethodReference(
+                                new TypeRef(clrSafeTarget), safeExpr.Property, TypeRef.Object,
+                                new List<TypeRef> { TypeRef.Object }));
+                        }
+                        else if (_shadowBindings.TryGetValue(saTypeName, out var shadowWire) && IsShadowFallbackField(saTypeName, safeExpr.Property))
+                        {
+                            string wire = shadowWire.Contains('.') ? shadowWire[(shadowWire.LastIndexOf('.') + 1) ..] : shadowWire;
+                            then.Call(new MethodReference(new TypeRef(wire), safeExpr.Property, TypeRef.Object, new List<TypeRef> { TypeRef.Object }));
+                        }
+                        else
+                        {
+                            // Determine the field type
+                            var saFieldType = FindFieldType(saTypeName, safeExpr.Property);
+                            then.Ldfld(new FieldReference(new TypeRef(saTypeName), safeExpr.Property, saFieldType));
+                        }
                     },
                     els => els.Ldnull());
                 break;
@@ -2683,7 +2813,7 @@ public class IRCodeGenerator
                 // receiver must be pushed FIRST (before the arguments) to land
                 // in locals[0]. (Delegates keep the receiver-last convention.)
                 bool isInstanceCall = (call.Symbol is FunctionDeclaration instCallFunc && instCallFunc.IsInstance)
-                    || (call.Symbol is ExternalMethod emInst && !emInst.Info.IsStatic);
+                    || (call.Symbol is ExternalMethod emInst && !emInst.IsStatic);
                 bool isExtensionCall = call.Symbol is FunctionDeclaration extCheck && extCheck.IsExtension;
                 // `host.Method(args)` — an explicit call to the shadow target's
                 // C# binding. Emitted as `callnative` so it bypasses the module
@@ -2789,13 +2919,13 @@ public class IRCodeGenerator
 
                 if (call.Symbol is ExternalMethod em)
                 {
-                    var paramTypes = em.Info.GetParameters().Select(p => MapTypeFromSystemType(p.ParameterType)).ToList();
-                    if (!em.Info.IsStatic)
+                    var paramTypes = em.Parameters.Select(p => MapTypeFromSystemType(p.Type)).ToList();
+                    if (!em.IsStatic)
                         paramTypes.Insert(0, TypeRef.Object);
                     var target = new MethodReference(
                         new TypeRef(em.ClassName),
                         em.MethodName,
-                        MapTypeFromSystemType(em.Info.ReturnType),
+                        MapTypeFromSystemType(em.ReturnType),
                         paramTypes
                     );
                     if (isHostCall)
@@ -2852,8 +2982,21 @@ public class IRCodeGenerator
                             : ResolveTypeName(instanceFunc.ContractName ?? "TODO");
                     bool isClrImportInstance = !isNativeBinding && _clrImports.ContainsKey(instanceFunc.ContractName ?? "");
                     // Generic contract instance: b.get() where b: Box<int> — the
-                    // target is the materialized name (Box<int32>).
-                    if (call.Callee is MemberExpression recvMem
+                    // target is the materialized name (Box<int32>). The
+                    // analyzer's substituted symbol carries the concrete type
+                    // arguments for ANY receiver shape (identifier, field
+                    // chain like this.list.Count(), call result); the
+                    // identifier-receiver heuristic below remains as a
+                    // fallback for symbols without TypeArguments. Without
+                    // materialization the callvirt targets the definition
+                    // name, which the VM cannot resolve on the materialized
+                    // class (and falls back to a native lookup that fails).
+                    if (!isNativeBinding && !isClrImportInstance
+                        && instanceFunc.TypeArguments.Count > 0)
+                    {
+                        instanceTarget = MaterializedContractName(instanceFunc.ContractName ?? "", instanceFunc.TypeArguments);
+                    }
+                    else if (call.Callee is MemberExpression recvMem
                         && recvMem.Object is IdentifierExpression recvId
                         && _variableTypes.TryGetValue(recvId.Name, out var recvType)
                         && recvType is TypeDescriptor.GenericInstance recvGen
@@ -3023,6 +3166,34 @@ public class IRCodeGenerator
                 }
                 break;
 
+            case Contract.Compiler.AST.RangeExpression rangeExpr:
+                {
+                    // A range is a Range value (prelude contract): allocate,
+                    // then run the ctor — 3-arg (direction-inferring) when no
+                    // step was written, 4-arg with an explicit step.
+                    string rangeWire = ResolveTypeName("Range");
+                    ib.Newobj(new TypeRef(rangeWire));
+                    ib.Dup();
+                    GenerateExpression(ib, rangeExpr.Start, paramMap);
+                    GenerateExpression(ib, rangeExpr.End, paramMap);
+                    ib.LdcI4(rangeExpr.Inclusive ? 1 : 0);
+                    if (rangeExpr.Step != null)
+                    {
+                        GenerateExpression(ib, rangeExpr.Step, paramMap);
+                        ib.Call(new MethodReference(
+                            new TypeRef(rangeWire), ".ctor", TypeRef.Void,
+                            new List<TypeRef> { TypeRef.Object, TypeRef.Int32, TypeRef.Int32, TypeRef.Bool, TypeRef.Int32 }));
+                    }
+                    else
+                    {
+                        ib.Call(new MethodReference(
+                            new TypeRef(rangeWire), ".ctor", TypeRef.Void,
+                            new List<TypeRef> { TypeRef.Object, TypeRef.Int32, TypeRef.Int32, TypeRef.Bool }));
+                    }
+                    ib.Pop();
+                }
+                break;
+
             case ArrayLiteralExpression arrLit:
                 ib.LdcI4(arrLit.Elements.Count);
                 ib.Newarr(ElementTypeOfArrayLiteral(arrLit));
@@ -3072,8 +3243,21 @@ public class IRCodeGenerator
                         }
                         // Static field read (Config.count) — no receiver to push.
                         // Key by the DECLARING type so inherited statics resolve.
+                        // ClrImport types have no field records in the module
+                        // for ldsfld to resolve against, so their static
+                        // property/field reads dispatch through the native
+                        // resolver as a zero-arg call instead.
                         var staticDecl = FieldDeclaringTypeName(memObjName, mem.Property, staticOnly: true) ?? memObjName;
-                        ib.Ldsfld(new FieldReference(new TypeRef(staticDecl), mem.Property, FindFieldType(staticDecl, mem.Property)));
+                        if (_clrImports.TryGetValue(staticDecl, out var clrStaticType))
+                        {
+                            ib.Call(new MethodReference(
+                                new TypeRef(clrStaticType), mem.Property, TypeRef.Object,
+                                new List<TypeRef>()));
+                        }
+                        else
+                        {
+                            ib.Ldsfld(new FieldReference(new TypeRef(staticDecl), mem.Property, FindFieldType(staticDecl, mem.Property)));
+                        }
                         break;
                     }
 
@@ -3103,7 +3287,35 @@ public class IRCodeGenerator
                         ib.Ldlen();
                         break;
                     }
-                    GenerateExpression(ib, mem.Object, paramMap);
+                    // Type-rooted instance access (`GameRoot.SelectedWorld`):
+                    // the root identifier names a contract, not a variable, so
+                    // generating it as an expression emits ldloc for a
+                    // nonexistent local. When the contract exposes a static
+                    // `Instance` field, load that as the receiver — the
+                    // singleton convention engine facades model — and let the
+                    // instance-field read below proceed against it. ClrImport
+                    // types carry no field records in the module, so their
+                    // Instance hop goes through the native resolver instead
+                    // of ldsfld (which cannot resolve against the field table).
+                    if (mem.Object is IdentifierExpression typeRoot
+                        && !_variableTypes.ContainsKey(typeRoot.Name)
+                        && TryGetStaticInstanceReference(memObjName, out var instanceRef))
+                    {
+                        if (_clrImports.TryGetValue(memObjName, out var clrInstanceType))
+                        {
+                            ib.Call(new MethodReference(
+                                new TypeRef(clrInstanceType), "Instance", TypeRef.Object,
+                                new List<TypeRef>()));
+                        }
+                        else
+                        {
+                            ib.Ldsfld(instanceRef);
+                        }
+                    }
+                    else
+                    {
+                        GenerateExpression(ib, mem.Object, paramMap);
+                    }
                     if (_clrImports.TryGetValue(memObjName, out var clrFieldTarget))
                     {
                         // ClrImport instance facade field → a CLR instance
@@ -3121,9 +3333,10 @@ public class IRCodeGenerator
                         ib.Call(new MethodReference(new TypeRef(wire), mem.Property, TypeRef.Object, new List<TypeRef> { TypeRef.Object }));
                         break;
                     }
-                    if (mem.Property is "Length" or "Count")
+                    if (mem.Property is "Length" or "Count"
+                        && FieldDeclaringTypeName(memObjName, mem.Property, staticOnly: false) == null)
                     {
-                        // Array length
+                        // Array length (no contract field by this name shadows it)
                         ib.Ldlen();
                     }
                     else
@@ -3247,6 +3460,42 @@ public class IRCodeGenerator
         return args.ToArray();
     }
 
+    /// <summary>Field attributes are stored as synthetic type-level annotations
+    /// (<c>__FieldAttribute(field, attr, args...)</c>) so they survive the IR
+    /// wire format and are visible to runtime reflection without a new field
+    /// record slot.</summary>
+    private static void EmitFieldAttributes(ClassBuilder cb, StructField field)
+    {
+        foreach (var attr in field.Attributes)
+        {
+            var args = new List<string> { field.Name, attr.Name };
+            args.AddRange(EncodeAttributeArgs(attr));
+            cb.Attribute("__FieldAttribute", args.ToArray());
+        }
+    }
+
+    private static void EmitFieldAttributes(StructBuilder sb, StructField field)
+    {
+        foreach (var attr in field.Attributes)
+        {
+            var args = new List<string> { field.Name, attr.Name };
+            args.AddRange(EncodeAttributeArgs(attr));
+            sb.Attribute("__FieldAttribute", args.ToArray());
+        }
+    }
+
+    /// <summary>Parameter attributes are stored on the method as
+    /// <c>__ParameterAttribute(irIndex, paramName, attr, args...)</c>.</summary>
+    private static void EmitParameterAttributes(MethodBuilder mb, int irIndex, Parameter p)
+    {
+        foreach (var attr in p.Attributes)
+        {
+            var args = new List<string> { irIndex.ToString(), p.Name, attr.Name };
+            args.AddRange(EncodeAttributeArgs(attr));
+            mb.Attribute("__ParameterAttribute", args.ToArray());
+        }
+    }
+
     private TypeRef MapType(string type) => MapType(TypeDescriptor.Parse(type));
 
     private TypeRef MapType(TypeDescriptor type) => type switch
@@ -3295,56 +3544,16 @@ public class IRCodeGenerator
         string lenName = $"__forLen_{temp}";
         string idxName = $"__forIdx_{temp}";
         string dictName = $"__forDict_{temp}";
+        string keyName = $"__forKey_{temp}";
+        string valName = $"__forVal_{temp}";
 
-        // ── Range: desugar straight to the C-style loop ──
-        if (forIn.Iterable is RangeExpression range)
+        // Enumerator-pattern loops (custom contracts and Range — ranges are
+        // Range values now, not a desugared C-style loop) drive the
+        // GetEnumerator/MoveNext/Current protocol instead of the index
+        // skeleton below.
+        if (forIn.Kind == IterationKind.Pattern)
         {
-            string startName = $"__rngStart_{temp}";
-            string endName = $"__rngEnd_{temp}";
-            string stepName = $"__rngStep_{temp}";
-            ib.Local(startName, TypeRef.Int32);
-            ib.Local(endName, TypeRef.Int32);
-            ib.Local(stepName, TypeRef.Int32);
-            EnsureLocal(ib, forIn.Variable, TypeRef.Int32);
-
-            GenerateExpression(ib, range.Start, paramMap);
-            ib.Stloc(startName);
-            GenerateExpression(ib, range.End, paramMap);
-            ib.Stloc(endName);
-            if (range.Step != null)
-                GenerateExpression(ib, range.Step, paramMap);
-            else
-                ib.LdcI4(1);
-            ib.Stloc(stepName);
-
-            // var i = start;
-            var initBlock = new Contract.Compiler.AST.BlockStatement(forIn.Line, forIn.Column);
-            initBlock.Statements.Add(new VariableDeclaration(
-                forIn.Variable, new TypeDescriptor.Named("int"),
-                new IdentifierExpression(startName, forIn.Line, forIn.Column),
-                forIn.Line, forIn.Column));
-
-            // (step > 0) ? i <=|< end : i >=|> end
-            int l = forIn.Line, c2 = forIn.Column;
-            var stepPositive = new BinaryExpression(
-                new IdentifierExpression(stepName, l, c2), ">", new LiteralExpression(0, l, c2), l, c2);
-            var forward = new BinaryExpression(
-                new IdentifierExpression(forIn.Variable, l, c2),
-                range.Inclusive ? "<=" : "<",
-                new IdentifierExpression(endName, l, c2), l, c2);
-            var backward = new BinaryExpression(
-                new IdentifierExpression(forIn.Variable, l, c2),
-                range.Inclusive ? ">=" : ">",
-                new IdentifierExpression(endName, l, c2), l, c2);
-            var condition = new TernaryExpression(stepPositive, forward, backward, l, c2);
-
-            // i += step
-            var update = new BinaryExpression(
-                new IdentifierExpression(forIn.Variable, l, c2), "+=",
-                new IdentifierExpression(stepName, l, c2), l, c2);
-
-            var forStmt = new ForStatement(initBlock, condition, update, forIn.Body, l, c2);
-            GenerateStatement(ib, forStmt, paramMap);
+            GeneratePatternForInStatement(ib, forIn, paramMap, temp);
             return;
         }
 
@@ -3359,10 +3568,24 @@ public class IRCodeGenerator
         ib.Local(collName, TypeRef.Object);
         ib.Local(lenName, TypeRef.Int32);
         ib.Local(idxName, TypeRef.Int32);
-        if (isDict) ib.Local(dictName, TypeRef.Object);
+        if (isDict)
+        {
+            ib.Local(dictName, TypeRef.Object);
+            ib.Local(keyName, TypeRef.Object);
+            ib.Local(valName, TypeRef.Object);
+        }
         EnsureLocal(ib, forIn.Variable, elemRef);
         if (isDict && forIn.ValueVariable != null)
             EnsureLocal(ib, forIn.ValueVariable, TypeRef.Object);
+
+        // Loop variables never pass through a VariableDeclaration, so teach
+        // the member-access resolver their types explicitly — otherwise
+        // `elem.Field` on a loop variable resolves against the variable
+        // NAME instead of its type ("Unresolved field 'p.Key'").
+        if (forIn.ResolvedElementType != null)
+            _variableTypes[forIn.Variable] = forIn.ResolvedElementType;
+        if (forIn.ValueVariable != null && forIn.ResolvedValueType != null)
+            _variableTypes[forIn.ValueVariable] = forIn.ResolvedValueType;
 
         // __coll = iterable (and __dict = d for the pair form).
         GenerateExpression(ib, forIn.Iterable, paramMap);
@@ -3376,7 +3599,12 @@ public class IRCodeGenerator
         // __len = count: arrays → ldlen; List → List.Count; Dict → len(Dict.Keys(d)).
         // Protocol calls go straight to the stdlib bindings — these nodes are
         // synthesized here (post-analysis), so they carry no resolver symbols.
-        if (!isDict && forIn.IsArray)
+        if (forIn.Kind == IterationKind.StringChars)
+        {
+            ib.Ldloc(collName);
+            ib.Call(StringLengthReference);
+        }
+        else if (!isDict && forIn.IsArray)
         {
             ib.Ldloc(collName);
             ib.Ldlen();
@@ -3418,7 +3646,15 @@ public class IRCodeGenerator
             body.Pop();
 
             // Bind the iteration variable(s).
-            if (!isDict)
+            if (forIn.Kind == IterationKind.StringChars)
+            {
+                // Strings iterate their characters (1-char strings).
+                body.Ldloc(collName);
+                body.Ldloc(idxName);
+                body.Call(StringCharAtReference);
+                body.Stloc(forIn.Variable);
+            }
+            else if (!isDict)
             {
                 if (forIn.IsArray)
                 {
@@ -3440,12 +3676,27 @@ public class IRCodeGenerator
                 body.Ldloc(collName);
                 body.Ldloc(idxName);
                 body.Ldelem();
-                body.Stloc(forIn.Variable);
+                body.Stloc(keyName);
 
                 body.Ldloc(dictName);
-                body.Ldloc(forIn.Variable);
+                body.Ldloc(keyName);
                 body.Call(DictGetReference);
-                body.Stloc(forIn.ValueVariable!);
+                body.Stloc(valName);
+
+                if (forIn.ValueVariable != null)
+                {
+                    body.Ldloc(keyName);
+                    body.Stloc(forIn.Variable);
+                    body.Ldloc(valName);
+                    body.Stloc(forIn.ValueVariable!);
+                }
+                else
+                {
+                    // Single-var form: the element is a KeyValuePair<K, V>,
+                    // exactly like enumerating IEnumerable<KeyValuePair<K, V>>.
+                    EmitKeyValuePair(body, forIn, keyName, valName);
+                    body.Stloc(forIn.Variable);
+                }
             }
 
             GenerateStatement(body, forIn.Body, paramMap);
@@ -3461,6 +3712,128 @@ public class IRCodeGenerator
 
         // For the Dict path we need the ORIGINAL dict for Get calls — keep it
         // in its own temp alongside the keys array.
+    }
+
+    /// <summary>Constructs a <c>KeyValuePair&lt;K, V&gt;</c> (prelude contract)
+    /// from the key/val temps and leaves it on the stack.</summary>
+    private void EmitKeyValuePair(InstructionBuilder ib, Contract.Compiler.AST.ForInStatement forIn, string keyName, string valName)
+    {
+        string kvpWire = forIn.ResolvedElementType is TypeDescriptor.GenericInstance kvp
+            ? MaterializedContractName(kvp)
+            : "KeyValuePair";
+        var keyRef = forIn.ResolvedKeyType != null ? MapType(forIn.ResolvedKeyType) : TypeRef.Object;
+        var valRef = forIn.ResolvedValueType != null ? MapType(forIn.ResolvedValueType) : TypeRef.Object;
+        ib.Newobj(new TypeRef(kvpWire));
+        ib.Dup();
+        ib.Ldloc(keyName);
+        ib.Ldloc(valName);
+        ib.Call(new MethodReference(
+            new TypeRef(kvpWire), ".ctor", TypeRef.Void,
+            new List<TypeRef> { TypeRef.Object, keyRef, valRef }));
+        ib.Pop();
+    }
+
+    /// <summary>Wire name for a pattern-protocol declaring type: the
+    /// materialized name for generic user contracts, otherwise the resolved
+    /// contract name recorded by the analyzer.</summary>
+    private string WireNameForPattern(TypeDescriptor? type, string? contractName)
+    {
+        if (type is TypeDescriptor.GenericInstance g && IsUserGenericContract(g.Name))
+            return MaterializedContractName(g);
+        return ResolveTypeName(contractName ?? "object");
+    }
+
+    /// <summary>
+    /// Lowers a pattern-protocol <c>for x in iterable</c>: drives
+    /// <c>GetEnumerator()</c>/<c>MoveNext()</c>/<c>Current()</c> with callvirt
+    /// so overrides dispatch on the concrete types (the .NET foreach
+    /// protocol). The pair form reads <c>Key</c>/<c>Value</c> fields off the
+    /// current element.
+    /// </summary>
+    private void GeneratePatternForInStatement(InstructionBuilder ib, Contract.Compiler.AST.ForInStatement forIn, Dictionary<string, int> paramMap, int temp)
+    {
+        string collName = $"__forArr_{temp}";
+        string enumName = $"__forEnum_{temp}";
+        string curName = $"__forCur_{temp}";
+
+        ib.Local(collName, TypeRef.Object);
+        ib.Local(enumName, TypeRef.Object);
+        ib.Local(curName, TypeRef.Object);
+        EnsureLocal(ib, forIn.Variable, TypeRef.Object);
+        if (forIn.ValueVariable != null)
+            EnsureLocal(ib, forIn.ValueVariable, TypeRef.Object);
+
+        // Same loop-variable registration as the index skeleton: member
+        // access on the bound variables needs their static types.
+        if (forIn.ResolvedElementType != null)
+            _variableTypes[forIn.Variable] = forIn.ResolvedElementType;
+        if (forIn.ValueVariable != null && forIn.ResolvedValueType != null)
+            _variableTypes[forIn.ValueVariable] = forIn.ResolvedValueType;
+
+        string iterWire = WireNameForPattern(forIn.IterableType, forIn.GetEnumeratorContractName);
+        string enumWire = WireNameForPattern(forIn.EnumeratorType, forIn.EnumeratorContractName);
+
+        var getEnumRef = new MethodReference(new TypeRef(iterWire), "GetEnumerator",
+            forIn.EnumeratorType != null ? MapType(forIn.EnumeratorType) : TypeRef.Object,
+            new List<TypeRef> { TypeRef.Object });
+        var moveNextRef = new MethodReference(new TypeRef(enumWire), "MoveNext",
+            TypeRef.Bool, new List<TypeRef> { TypeRef.Object });
+        var currentRef = new MethodReference(new TypeRef(enumWire), "Current",
+            forIn.ResolvedElementType is { } elemType && !elemType.IsEmpty ? MapType(elemType) : TypeRef.Object,
+            new List<TypeRef> { TypeRef.Object });
+
+        // __coll = iterable; __enum = __coll.GetEnumerator()
+        GenerateExpression(ib, forIn.Iterable, paramMap);
+        ib.Stloc(collName);
+        ib.Ldloc(collName);
+        ib.Callvirt(getEnumRef);
+        ib.Stloc(enumName);
+
+        // Loop condition: __enum.MoveNext()
+        ib.Ldloc(enumName);
+        ib.Callvirt(moveNextRef);
+
+        _loopContinueEmitters.Push(body =>
+        {
+            body.Ldloc(enumName);
+            body.Callvirt(moveNextRef);
+        });
+
+        ib.While("stack", body =>
+        {
+            body.Pop();
+
+            body.Ldloc(enumName);
+            body.Callvirt(currentRef);
+            body.Stloc(curName);
+
+            if (forIn.ValueVariable != null)
+            {
+                string elemWireK = WireNameForPattern(forIn.ResolvedElementType, forIn.KeyFieldContractName);
+                body.Ldloc(curName);
+                body.Ldfld(new FieldReference(new TypeRef(elemWireK), "Key",
+                    forIn.ResolvedKeyType != null ? MapType(forIn.ResolvedKeyType) : TypeRef.Object));
+                body.Stloc(forIn.Variable);
+
+                string elemWireV = WireNameForPattern(forIn.ResolvedElementType, forIn.ValueFieldContractName);
+                body.Ldloc(curName);
+                body.Ldfld(new FieldReference(new TypeRef(elemWireV), "Value",
+                    forIn.ResolvedValueType != null ? MapType(forIn.ResolvedValueType) : TypeRef.Object));
+                body.Stloc(forIn.ValueVariable!);
+            }
+            else
+            {
+                body.Ldloc(curName);
+                body.Stloc(forIn.Variable);
+            }
+
+            GenerateStatement(body, forIn.Body, paramMap);
+
+            body.Ldloc(enumName);
+            body.Callvirt(moveNextRef);
+        });
+        _loopContinueEmitters.Pop();
+        ib.Pop();   // consume the loop's final condition value
     }
 
     private void GenerateLoopIncrement(InstructionBuilder body, string idxName)
@@ -3998,24 +4371,22 @@ public class IRCodeGenerator
         return false;
     }
 
-    private TypeRef MapTypeFromSystemType(System.Type t)
+    private TypeRef MapTypeFromSystemType(MetadataTypeRef t)
     {
         if (t.IsArray)
         {
-            var elementType = t.GetElementType();
+            var elementType = t.ElementType;
             if (elementType != null)
-            {
                 return new TypeRef(MapTypeFromSystemType(elementType).Name + "[]");
-            }
             return new TypeRef("int[]");
         }
-        return t == typeof(string) ? TypeRef.String
-            : (t == typeof(object) ? TypeRef.Object
-            : (t == typeof(void) ? TypeRef.Void
-            : (t == typeof(bool) ? TypeRef.Bool
-            : (t == typeof(long) ? TypeRef.Int64
-            : (t == typeof(double) ? TypeRef.Float64
-            : (t == typeof(float) ? TypeRef.Float32
+        return t.Is("System.String") ? TypeRef.String
+            : (t.Is("System.Object") ? TypeRef.Object
+            : (t.Is("System.Void") ? TypeRef.Void
+            : (t.Is("System.Boolean") ? TypeRef.Bool
+            : (t.Is("System.Int64") ? TypeRef.Int64
+            : (t.Is("System.Double") ? TypeRef.Float64
+            : (t.Is("System.Single") ? TypeRef.Float32
             : TypeRef.Int32))))));
     }
 
@@ -4069,6 +4440,13 @@ public class IRCodeGenerator
     private static readonly MethodReference DictGetReference = new(
         new TypeRef("Dict"), "Get", TypeRef.Object,
         new List<TypeRef> { TypeRef.Object, TypeRef.Object });
+    // String iteration: for (c in str) reads characters via the String binding.
+    private static readonly MethodReference StringLengthReference = new(
+        new TypeRef("String"), "Length", TypeRef.Int32,
+        new List<TypeRef> { TypeRef.String });
+    private static readonly MethodReference StringCharAtReference = new(
+        new TypeRef("String"), "CharAt", TypeRef.String,
+        new List<TypeRef> { TypeRef.String, TypeRef.Int32 });
 
     private MethodReference ResolveFunctionReference(string fallbackDeclaringType, string name, int argCount)
     {
@@ -4109,8 +4487,19 @@ public class IRCodeGenerator
         return null;
     }
 
-    private string? GetSourceLine(int line) 
-        => (line > 0 && line <= _sourceLines.Length) ? _sourceLines[line - 1] : null;
+    private string? GetSourceLine(int line)
+    {
+        if (line <= 0) return null;
+        var source = _diagnostics.GetSource(_currentSourceFile);
+        if (source == null) return null;
+        var key = _currentSourceFile ?? "";
+        if (!_sourceLinesByFile.TryGetValue(key, out var lines))
+        {
+            lines = source.Split('\n');
+            _sourceLinesByFile[key] = lines;
+        }
+        return line <= lines.Length ? lines[line - 1] : null;
+    }
 
     // ── Design-by-contract codegen ─────────────────────────────────
 

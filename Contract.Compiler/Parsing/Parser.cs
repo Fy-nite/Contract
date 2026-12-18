@@ -115,7 +115,7 @@ namespace Contract.Compiler.Parsing
                             Consume(TokenType.Identifier, "Expected identifier after '.' in namespace");
                             ns.Append('.').Append(Previous.Text);
                         }
-                        Consume(TokenType.Semicolon, "Expected ';' after namespace declaration");
+                        ExpectSemicolon("Expected ';' after namespace declaration");
                         _currentNamespace = ns.ToString();
                     }
                     else if (Match(TokenType.Import))
@@ -135,7 +135,7 @@ namespace Contract.Compiler.Parsing
                             }
                             program.NamespaceImports.Add(ns.ToString());
                         }
-                        Consume(TokenType.Semicolon, "Expected ';' after import statement");
+                        ExpectSemicolon("Expected ';' after import statement");
                     }
                     else if (Match(TokenType.Contract))
                     {

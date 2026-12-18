@@ -1,0 +1,29 @@
+import __builtin.std;
+import "derive_lib.orbt";
+
+// The derive generator package as a compiled module (the stdlib shipping
+// form): hooks, target introspection, and generated source all work from the
+// compiled .orbt reference.
+<Derive(ToString, Equatable, Duplicate, MathOps)>
+Contract Version {
+    major: int;
+    minor: int;
+
+    constructor() {
+        this.major = 1;
+        this.minor = 2;
+    }
+
+    static fn Main() {
+        var a: Version = new Version();
+        var b: Version = a.duplicate();
+        IO.Println(a.to_string());
+        IO.Println(a.equals(b));
+        b.minor = 5;
+        IO.Println(a.equals(b));
+        IO.Println(b.to_string());
+        var sum: Version = Version.Add(new Version(), b);
+        IO.Println(sum.to_string());
+        IO.Println(Version.Neg(sum).to_string());
+    }
+}

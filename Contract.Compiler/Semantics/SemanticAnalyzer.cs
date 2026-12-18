@@ -10,6 +10,7 @@ namespace Contract.Compiler.Semantics
     {
         private readonly SymbolTable _symbolTable;
         private readonly DiagnosticBag _diagnostics;
+        private readonly MetadataAssemblySession? _metadata;
         private readonly TypeRegistry _typeRegistry = new();
         private readonly Stack<Dictionary<string, VariableDeclaration>> _scopes = new();
         /// <summary>Parallel to <see cref="_scopes"/>: tracks which variables in each scope are mutable (var) vs immutable (let).</summary>
@@ -43,17 +44,29 @@ namespace Contract.Compiler.Semantics
         private readonly Dictionary<string, Dictionary<string, FunctionDeclaration>> _extensionMethods
             = new(StringComparer.OrdinalIgnoreCase);
 
-        public SemanticAnalyzer(SymbolTable symbolTable, DiagnosticBag diagnostics, string? mainSourceFile = null, bool isExecutable = true)
+        public SemanticAnalyzer(SymbolTable symbolTable, DiagnosticBag diagnostics, string? mainSourceFile = null, bool isExecutable = true, MetadataAssemblySession? metadata = null)
         {
             _symbolTable = symbolTable;
             _diagnostics = diagnostics;
+            _metadata = metadata;
             _mainSourceFile = mainSourceFile;
             _isExecutable = isExecutable;
         }
 
-        public void Analyze(Program program)
+        public void Analyze(Program program, IReadOnlySet<string>? onlyFiles = null)
         {
             _program = program;
+
+            // Inject compiler-prelude contracts (Range, KeyValuePair<K,V>)
+            // before any registry/index building below, so they resolve like
+            // user declarations in every entry point. User contracts with the
+            // same name shadow them.
+            Prelude.InjectInto(program, _diagnostics);
+            bool ShouldAnalyzeFile(string? sourceFile)
+            {
+                if (onlyFiles == null || sourceFile == null) return true;
+                return onlyFiles.Contains(ProjectCompiler.PathKey(sourceFile));
+            }
 
             // Register namespace imports so short module names resolve.
             foreach (var ns in program.NamespaceImports)
@@ -137,11 +150,6 @@ namespace Contract.Compiler.Semantics
                 }
             }
 
-            // Materialize fields inherited from assembly-linked (external) bases:
-            // synthesized facade contracts are analysis-time only — their fields
-            // have no VM type record — so copy the public instance surface into
-            // the derived contract as real fields (VM instances then carry
-            // Name/Active/Owner/... as state a host can sync).
             MaterializeExternalBaseFields(program);
 
             // Validate every field declaration's type (contracts, structs, and
@@ -199,21 +207,37 @@ namespace Contract.Compiler.Semantics
             // Second pass: detailed analysis
             foreach (var contract in program.Contracts)
             {
+                if (contract.IsExternal) continue;
+                if (!ShouldAnalyzeFile(contract.SourceFile)) continue;
                 AnalyzeContract(contract);
             }
 
             foreach (var func in program.Functions)
             {
+                if (!ShouldAnalyzeFile(func.SourceFile)) continue;
                 AnalyzeFunction(func);
             }
 
-            EmitDeadCodeWarnings(program);
+            // Snapshot warnings depend on symbol-usage sets populated by all
+            // analyzed bodies; in incremental mode unchanged bodies weren't
+            // re-walked, so carry forward prior diagnostics instead of emitting
+            // false "never used" warnings.
+            if (onlyFiles == null)
+                EmitDeadCodeWarnings(program);
         }
 
         // ── Dead-code & unused-import warnings ───────────────────────────────
 
         private void EmitDeadCodeWarnings(Program program)
         {
+            // Dead-code / unused-declaration warnings are derived from a
+            // successful analysis. When the program already has errors the
+            // symbol usage sets are incomplete (a broken declaration or call
+            // never records its reads), so emitting "never used" warnings only
+            // piles noise onto the real errors. Suppress them until the errors
+            // are fixed.
+            if (_diagnostics.HasErrors) return;
+
             // ── Entry point ─────────────────────────────────────────────────
             // Computed first: a compilation without any Main is a *library*
             // build — its contracts are API surface included from other paths,
@@ -238,6 +262,7 @@ namespace Contract.Compiler.Semantics
             {
                 if (isLibrary) break;
                 if (contract.SourceFile == null) continue;              // synthesized from compiled modules
+                if (contract.SourceFile == Prelude.SourceFileName) continue;  // compiler prelude (Range, KeyValuePair)
                 if (contract.Attributes.Any(a => a.Name.Equals("AssemblyRef", StringComparison.OrdinalIgnoreCase)))
                     continue;                                            // assembly-link anchor, not a real declaration
                 if (HasEntryPoint(contract)) continue;                  // the runtime calls Program.Main
@@ -284,6 +309,7 @@ namespace Contract.Compiler.Semantics
                 // Sum-type machinery (variant factories, tag fields) is
                 // compiler-generated; never report it as dead code.
                 if (contract.IsSumTypeBase || contract.SumTypeOf != null) continue;
+                if (contract.SourceFile == Prelude.SourceFileName) continue;
                 foreach (var member in contract.Members)
                 {
                     if (member is not FunctionDeclaration func) continue;
@@ -301,6 +327,7 @@ namespace Contract.Compiler.Semantics
             {
                 if (contract.IsSumTypeBase || contract.SumTypeOf != null) continue;
                 if (contract.IsExternal) continue;   // assembly-linked / compiled reference
+                if (contract.SourceFile == Prelude.SourceFileName) continue;
                 foreach (var field in contract.Fields)
                 {
                     bool read = _readFields.Contains((contract.Name, field.Name))
@@ -382,7 +409,15 @@ namespace Contract.Compiler.Semantics
 
         private void AnalyzeContract(ContractDeclaration contract)
         {
+            // External declarations (assembly-linked facades / synthesized
+            // compiled references) carry complete signatures already; they have
+            // no bodies or source to analyze. Re-walking every constructor and
+            // member of the hundreds of imported types on every compile dominated
+            // project analysis time.
+            if (contract.IsExternal) return;
+
             _currentContractName = contract.Name;
+            _currentSourceFile = contract.SourceFile;
             PushTypeParams(contract.TypeParameters);
             foreach (var ctor in contract.Constructors)
             {
@@ -415,6 +450,7 @@ namespace Contract.Compiler.Semantics
         {
             foreach (var contract in program.Contracts)
             {
+                _currentSourceFile = contract.SourceFile;
                 // Generic contract fields reference the type params (T) — push
                 // them so field validation accepts the literal parameter names.
                 PushTypeParams(contract.TypeParameters);
@@ -429,6 +465,7 @@ namespace Contract.Compiler.Semantics
 
             foreach (var structDecl in program.Structs)
             {
+                _currentSourceFile = structDecl.SourceFile;
                 ValidateFields(structDecl.Fields, "struct");
             }
         }
@@ -440,12 +477,12 @@ namespace Contract.Compiler.Semantics
             {
                 if (!seen.Add(field.Name))
                 {
-                    _diagnostics.AddError($"Field '{field.Name}' is already declared in this {ownerKind}", field.Line, field.Column);
+                    Error($"Field '{field.Name}' is already declared in this {ownerKind}", field.Line, field.Column);
                 }
 
                 if (field.Type.IsEmpty)
                 {
-                    _diagnostics.AddError($"Field '{field.Name}' must have a type", field.Line, field.Column);
+                    Error($"Field '{field.Name}' must have a type", field.Line, field.Column);
                     continue;
                 }
 
@@ -453,7 +490,7 @@ namespace Contract.Compiler.Semantics
                     && (string.Equals(n.Name, "void", StringComparison.OrdinalIgnoreCase)
                         || string.Equals(n.Name, "null", StringComparison.OrdinalIgnoreCase)))
                 {
-                    _diagnostics.AddError($"Field '{field.Name}' cannot have type '{n.Name}'", field.Line, field.Column);
+                    Error($"Field '{field.Name}' cannot have type '{n.Name}'", field.Line, field.Column);
                     continue;
                 }
 
@@ -465,7 +502,7 @@ namespace Contract.Compiler.Semantics
 
                 if (!IsValidTypeInContext(field.Type))
                 {
-                    _diagnostics.AddError($"Unknown type '{field.Type}' for field '{field.Name}'", field.Line, field.Column);
+                    Error($"Unknown type '{field.Type}' for field '{field.Name}'", field.Line, field.Column);
                 }
             }
         }
@@ -525,6 +562,9 @@ namespace Contract.Compiler.Semantics
         {
             _contractsByName.Clear();
             foreach (var c in program.Contracts)
+                if (!c.IsExternal)
+                    c.IsAttributeType = false;
+            foreach (var c in program.Contracts)
             {
                 _contractsByName[c.Name] = c;
                 if (c.FullName != c.Name)
@@ -533,6 +573,7 @@ namespace Contract.Compiler.Semantics
 
             foreach (var contract in program.Contracts)
             {
+                _currentSourceFile = contract.SourceFile;
                 var chain = new List<ContractDeclaration>();
                 var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 var current = contract;
@@ -548,7 +589,7 @@ namespace Contract.Compiler.Semantics
                 {
                     if (!seen.Add(current.Name))
                     {
-                        _diagnostics.AddError($"Inheritance cycle involving contract '{current.Name}'", current.Line, current.Column);
+                        Error($"Inheritance cycle involving contract '{current.Name}'", current.Line, current.Column);
                         break;
                     }
 
@@ -566,7 +607,7 @@ namespace Contract.Compiler.Semantics
                         var iface = _contractsByName.TryGetValue(ifaceName, out var ic) ? ic : FindContract(ifaceName);
                         if (iface == null)
                         {
-                            _diagnostics.AddError($"Unknown interface '{ifaceName}' on contract '{current.Name}'", current.Line, current.Column);
+                            Error($"Unknown interface '{ifaceName}' on contract '{current.Name}'", current.Line, current.Column);
                             continue;
                         }
                         ValidateInterfaceParent(current, iface);
@@ -582,8 +623,15 @@ namespace Contract.Compiler.Semantics
                     {
                         if (!_typeRegistry.IsValidType(baseName))
                         {
-                            _diagnostics.AddError($"Unknown base type '{baseName}' for contract '{current.Name}'", current.Line, current.Column);
+                            Error($"Unknown base type '{baseName}' for contract '{current.Name}'", current.Line, current.Column);
                         }
+                        break;
+                    }
+                    if (baseContract.IsAttributeType)
+                    {
+                        // Compiled attribute contracts keep their @Attribute
+                        // marker; their base chain may not be reconstructable.
+                        reachesAttribute = true;
                         break;
                     }
                     current = baseContract;
@@ -608,29 +656,160 @@ namespace Contract.Compiler.Semantics
                 {
                     _diagnostics.AddWarning(
                         $"'{contract.FullName}' cannot be instantiated — it does not implement: {string.Join(", ", contract.PendingAbstractMethods.Select(m => m.Name + "()"))}",
-                        contract.Line, contract.Column);
+                        contract.Line, contract.Column, contract.SourceFile);
                 }
             }
 
             foreach (var contract in program.Contracts)
             {
+                _currentSourceFile = contract.SourceFile;
                 ValidateAttributes(contract.Attributes, "contract", _contractsByName);
                 foreach (var ctor in contract.Constructors)
+                {
                     ValidateAttributes(ctor.Attributes, "constructor", _contractsByName);
+                    foreach (var p in ctor.Parameters)
+                        ValidateAttributes(p.Attributes, "parameter", _contractsByName);
+                }
+                foreach (var field in contract.Fields)
+                    ValidateAttributes(field.Attributes, "field", _contractsByName);
                 foreach (var member in contract.Members)
                 {
                     if (member is FunctionDeclaration func)
+                    {
                         ValidateAttributes(func.Attributes, "function", _contractsByName);
+                        foreach (var p in func.Parameters)
+                            ValidateAttributes(p.Attributes, "parameter", _contractsByName);
+                    }
                     else if (member is StructDeclaration structDecl)
+                    {
                         ValidateAttributes(structDecl.Attributes, "struct", _contractsByName);
+                        foreach (var field in structDecl.Fields)
+                            ValidateAttributes(field.Attributes, "field", _contractsByName);
+                    }
+                    else if (member is EnumDeclaration nestedEnum)
+                    {
+                        ValidateAttributes(nestedEnum.Attributes, "enum", _contractsByName);
+                    }
+                }
+                foreach (var indexer in contract.Indexers)
+                {
+                    ValidateAttributes(indexer.Attributes, "indexer", _contractsByName);
+                    foreach (var p in indexer.Parameters)
+                        ValidateAttributes(p.Attributes, "parameter", _contractsByName);
                 }
             }
 
             foreach (var structDecl in program.Structs)
+            {
+                _currentSourceFile = structDecl.SourceFile;
                 ValidateAttributes(structDecl.Attributes, "struct", _contractsByName);
+                foreach (var field in structDecl.Fields)
+                    ValidateAttributes(field.Attributes, "field", _contractsByName);
+                foreach (var method in structDecl.Methods)
+                {
+                    ValidateAttributes(method.Attributes, "function", _contractsByName);
+                    foreach (var p in method.Parameters)
+                        ValidateAttributes(p.Attributes, "parameter", _contractsByName);
+                }
+            }
+
+            foreach (var enumDecl in program.Enums)
+            {
+                _currentSourceFile = enumDecl.SourceFile;
+                ValidateAttributes(enumDecl.Attributes, "enum", _contractsByName);
+            }
 
             foreach (var func in program.Functions)
+            {
+                _currentSourceFile = func.SourceFile;
                 ValidateAttributes(func.Attributes, "function", _contractsByName);
+                foreach (var p in func.Parameters)
+                    ValidateAttributes(p.Attributes, "parameter", _contractsByName);
+            }
+
+            foreach (var ext in program.Extensions)
+            {
+                foreach (var func in ext.Methods)
+                {
+                    _currentSourceFile = func.SourceFile ?? ext.SourceFile;
+                    ValidateAttributes(func.Attributes, "function", _contractsByName);
+                    foreach (var p in func.Parameters)
+                        ValidateAttributes(p.Attributes, "parameter", _contractsByName);
+                }
+            }
+
+            ValidateCompileTimeHooks(program);
+        }
+
+        /// <summary>Compile-time hooks are zero-argument static void functions on
+        /// attribute contracts. They read the current application through the
+        /// ambient <c>__builtin.compile</c> module and return effects via it.</summary>
+        private void ValidateCompileTimeHooks(Program program)
+        {
+            void Check(FunctionDeclaration fn, string? file)
+            {
+                if (!fn.Attributes.Any(a => a.Name.Equals("CompileTime", StringComparison.OrdinalIgnoreCase)))
+                    return;
+                _currentSourceFile = file ?? fn.SourceFile;
+                if (!fn.IsStatic)
+                    Error("CompileTime hook must be static", fn.Line, fn.Column);
+                if (fn.Parameters.Count > 0)
+                    Error("CompileTime hook must not declare parameters; use Compile.Target*() / Compile.Arg*()", fn.Line, fn.Column);
+                if (fn.ReturnType != null)
+                {
+                    string ret = fn.ReturnType.ToString();
+                    bool defaultIntForExternal = fn.IsExternal
+                        && ret.Equals("int32", StringComparison.OrdinalIgnoreCase);
+                    if (!ret.Equals("void", StringComparison.OrdinalIgnoreCase) && !defaultIntForExternal)
+                        Error("CompileTime hook must return void", fn.Line, fn.Column);
+                }
+            }
+
+            foreach (var contract in program.Contracts)
+            {
+                foreach (var member in contract.Members)
+                    if (member is FunctionDeclaration fn)
+                        Check(fn, contract.SourceFile);
+            }
+            foreach (var structDecl in program.Structs)
+                foreach (var fn in structDecl.Methods)
+                    Check(fn, structDecl.SourceFile);
+            foreach (var fn in program.Functions)
+                Check(fn, fn.SourceFile);
+            foreach (var ext in program.Extensions)
+                foreach (var fn in ext.Methods)
+                    Check(fn, fn.SourceFile ?? ext.SourceFile);
+        }
+
+        /// <summary>Reads a Contract attribute type's optional <c>&lt;AttributeUsage&gt;</c>
+        /// rule (allowed target kinds and AllowMultiple).</summary>
+        private static (HashSet<string>? Targets, bool AllowMultiple) GetAttributeRule(ContractDeclaration attrContract)
+        {
+            var usage = attrContract.Attributes.FirstOrDefault(a => a.Name.Equals("AttributeUsage", StringComparison.OrdinalIgnoreCase));
+            if (usage == null) return (null, true);
+
+            string? targetsRaw = null;
+            if (usage.NamedArguments.TryGetValue("Targets", out var t)) targetsRaw = t;
+            else if (usage.Arguments.Count > 0) targetsRaw = usage.Arguments[0];
+            HashSet<string>? targets = null;
+            if (!string.IsNullOrWhiteSpace(targetsRaw))
+            {
+                string cleaned = targetsRaw.Trim().Trim('"');
+                var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var part in cleaned.Split(new[] { ',', ' ', '|', ';' }, StringSplitOptions.RemoveEmptyEntries))
+                    set.Add(part.Trim());
+                if (set.Contains("method")) set.Add("function");
+                if (set.Contains("type"))
+                {
+                    set.Add("contract"); set.Add("struct"); set.Add("enum");
+                }
+                if (set.Count > 0) targets = set;
+            }
+
+            bool allowMultiple = true;
+            if (usage.NamedArguments.TryGetValue("AllowMultiple", out var am))
+                allowMultiple = am.Trim().Trim('"').Equals("true", StringComparison.OrdinalIgnoreCase);
+            return (targets, allowMultiple);
         }
 
         /// <summary>
@@ -643,13 +822,13 @@ namespace Contract.Compiler.Semantics
         {
             if (iface.Fields.Any(f => !f.IsStatic))
             {
-                _diagnostics.AddError(
+                Error(
                     $"Interface '{iface.Name}' declares instance fields — interface-style parents must be stateless (fields live on the primary base)",
                     derived.Line, derived.Column);
             }
             if (iface.Constructors.Count > 0)
             {
-                _diagnostics.AddError(
+                Error(
                     $"Interface '{iface.Name}' declares constructors — interface-style parents cannot be constructed",
                     derived.Line, derived.Column);
             }
@@ -664,6 +843,11 @@ namespace Contract.Compiler.Semantics
         /// </summary>
         private void CollectAbstractRequirements(Program program)
         {
+            // Recompute from scratch: in incremental compiles the cached ASTs
+            // still carry the previous pass's list.
+            foreach (var c in program.Contracts)
+                c.PendingAbstractMethods.Clear();
+
             foreach (var contract in program.Contracts)
             {
                 var required = new List<FunctionDeclaration>();
@@ -780,7 +964,9 @@ namespace Contract.Compiler.Semantics
         }
 
         private void ValidateAttributes(List<AttributeUsage> attributes, string targetKind, Dictionary<string, ContractDeclaration> contractsByName)
-        {            foreach (var attr in attributes)
+        {
+            var reportedDuplicates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var attr in attributes)
             {
                 // Applying an attribute references its declaring contract.
                 _usedTypes.Add(attr.Name);
@@ -792,6 +978,20 @@ namespace Contract.Compiler.Semantics
                 //   <ClrImport(Type: "System.IO.File", Path: "Foo.dll")>  CLR type from project-local assembly
                 //   <DllImport("user32.dll")>                        native P/Invoke library
                 //   <ShadowBinding("IO")>                           IL shadows host IO (IL wins union)
+                //   <CompileTime>                                   marks an attribute hook method
+                //   <AttributeUsage(Targets: "...", AllowMultiple: true)> attribute target rule
+                if (attr.Name.Equals("CompileTime", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (targetKind != "function")
+                        Error("CompileTime attribute is only valid on functions", attr.Line, attr.Column);
+                    continue;
+                }
+                if (attr.Name.Equals("AttributeUsage", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (targetKind != "contract")
+                        Error("AttributeUsage attribute is only valid on contracts", attr.Line, attr.Column);
+                    continue;
+                }
                 if (attr.Name.Equals("NativeBinding", StringComparison.OrdinalIgnoreCase)
                     || attr.Name.Equals("ClrImport", StringComparison.OrdinalIgnoreCase)
                     || attr.Name.Equals("DllImport", StringComparison.OrdinalIgnoreCase)
@@ -800,7 +1000,7 @@ namespace Contract.Compiler.Semantics
                 {
                     if (targetKind != "contract")
                     {
-                        _diagnostics.AddError($"{attr.Name} attribute is only valid on contracts", attr.Line, attr.Column);
+                        Error($"{attr.Name} attribute is only valid on contracts", attr.Line, attr.Column);
                     }
                     else if (attr.Name.Equals("AssemblyRef", StringComparison.OrdinalIgnoreCase))
                     {
@@ -815,7 +1015,7 @@ namespace Contract.Compiler.Semantics
                         bool hasNamedType = attr.NamedArguments.ContainsKey("Type");
                         if (!hasPositional && !hasNamedType)
                         {
-                            _diagnostics.AddError(
+                            Error(
                                 "ClrImport expects either 1 positional argument (the type name) or a named 'Type' argument",
                                 attr.Line, attr.Column);
                         }
@@ -825,7 +1025,7 @@ namespace Contract.Compiler.Semantics
                         // NativeBinding, DllImport, ShadowBinding require exactly 1 positional arg
                         if (attr.Arguments.Count != 1)
                         {
-                            _diagnostics.AddError($"{attr.Name} expects exactly 1 argument (the binding target name), got {attr.Arguments.Count}", attr.Line, attr.Column);
+                            Error($"{attr.Name} expects exactly 1 argument (the binding target name), got {attr.Arguments.Count}", attr.Line, attr.Column);
                         }
                     }
                     continue;
@@ -844,23 +1044,34 @@ namespace Contract.Compiler.Semantics
                     {
                         int supplied = attr.Arguments.Count + attr.NamedArguments.Count;
                         // For generic attributes, first type args don't count as ctor args
-                        bool matchesExt = extCtors.Any(c => c.GetParameters().Length == supplied);
+                        bool matchesExt = extCtors.Any(c => c.ParameterCount == supplied);
                         if (extCtors.Count > 0 && !matchesExt && supplied != 0)
                         {
                             // Allow any arity when ctor list is empty? No, report but don't block
-                            var expected = string.Join(" or ", extCtors.Select(c => c.GetParameters().Length.ToString()).Distinct());
-                            _diagnostics.AddError($"Attribute '{attr.Name}' (C#) expects {expected} argument(s), got {supplied}", attr.Line, attr.Column);
+                            var expected = string.Join(" or ", extCtors.Select(c => c.ParameterCount.ToString()).Distinct());
+                            Error($"Attribute '{attr.Name}' (C#) expects {expected} argument(s), got {supplied}", attr.Line, attr.Column);
                         }
                         continue;
                     }
-                    _diagnostics.AddError($"Unknown attribute '{attr.Name}'", attr.Line, attr.Column);
+                    Error($"Unknown attribute '{attr.Name}'", attr.Line, attr.Column);
                     continue;
                 }
 
                 if (!attrContract.IsAttributeType)
                 {
-                    _diagnostics.AddError($"'{attr.Name}' is not an attribute type — it must inherit from Attribute", attr.Line, attr.Column);
+                    Error($"'{attr.Name}' is not an attribute type — it must inherit from Attribute", attr.Line, attr.Column);
                     continue;
+                }
+
+                var (allowedTargets, allowMultiple) = GetAttributeRule(attrContract);
+                if (allowedTargets != null && !allowedTargets.Contains(targetKind))
+                {
+                    Error($"Attribute '{attr.Name}' cannot be applied to a {targetKind} (allowed: {string.Join(", ", allowedTargets)})", attr.Line, attr.Column);
+                }
+                if (!allowMultiple && attributes.Count(a => a.Name.Equals(attr.Name, StringComparison.OrdinalIgnoreCase)) > 1
+                    && reportedDuplicates.Add(attr.Name))
+                {
+                    Error($"Attribute '{attr.Name}' cannot be applied multiple times (AllowMultiple is false)", attr.Line, attr.Column);
                 }
 
                 // Generic attribute arity check (type args)
@@ -876,7 +1087,7 @@ namespace Contract.Compiler.Semantics
                     }
                     if (suppliedTypeArgs != 0 && suppliedTypeArgs != attrContract.TypeParameters.Count)
                     {
-                        _diagnostics.AddError($"Attribute '{attr.Name}' expects {attrContract.TypeParameters.Count} type argument(s), got {suppliedTypeArgs}", attr.Line, attr.Column);
+                        Error($"Attribute '{attr.Name}' expects {attrContract.TypeParameters.Count} type argument(s), got {suppliedTypeArgs}", attr.Line, attr.Column);
                     }
                 }
 
@@ -884,15 +1095,54 @@ namespace Contract.Compiler.Semantics
                 if (attrContract.Constructors.Count > 0)
                 {
                     int supplied = attr.Arguments.Count + attr.NamedArguments.Count;
-                    bool matches = attrContract.Constructors.Any(c => c.Parameters.Count == supplied);
-                    // Also allow positional-only shorthand check for backwards compat
-                    if (!matches) matches = attrContract.Constructors.Any(c => c.Parameters.Count == attr.Arguments.Count);
-                    if (!matches)
+                    var matching = attrContract.Constructors
+                        .Where(c => c.Parameters.Count == supplied || c.Parameters.Count == attr.Arguments.Count)
+                        .ToList();
+                    if (matching.Count == 0)
                     {
                         var expected = string.Join(" or ", attrContract.Constructors.Select(c => c.Parameters.Count.ToString()).Distinct());
-                        _diagnostics.AddError($"Attribute '{attr.Name}' expects {expected} argument(s), got {supplied}", attr.Line, attr.Column);
+                        Error($"Attribute '{attr.Name}' expects {expected} argument(s), got {supplied}", attr.Line, attr.Column);
+                    }
+                    else
+                    {
+                        // Typed argument checking against the best matching ctor.
+                        var ctor = matching.FirstOrDefault(c => c.Parameters.Count == supplied) ?? matching[0];
+                        for (int i = 0; i < attr.TypedArguments.Count && i < ctor.Parameters.Count; i++)
+                            ValidateAttributeArgumentType(attr.Name, i, attr.TypedArguments[i], ctor.Parameters[i].Type, attr.Line, attr.Column);
+                        foreach (var kv in attr.TypedNamedArguments)
+                        {
+                            var param = ctor.Parameters.FirstOrDefault(p => p.Name.Equals(kv.Key, StringComparison.OrdinalIgnoreCase));
+                            if (param != null)
+                                ValidateAttributeArgumentType(attr.Name, -1, kv.Value, param.Type, attr.Line, attr.Column, kv.Key);
+                        }
                     }
                 }
+            }
+        }
+
+        private void ValidateAttributeArgumentType(string attrName, int index, AttributeArgument arg,
+            TypeDescriptor expected, int line, int column, string? namedKey = null)
+        {
+            string expectedName = expected.ToString().ToLowerInvariant();
+            if (expectedName.Length == 0 || expectedName is "object" or "any") return;
+            string kind = arg.Kind;
+            // Identifiers and null are accepted broadly (enums/constants/optional refs).
+            if (kind is "identifier" or "null") return;
+
+            bool ok = expectedName switch
+            {
+                "string" => kind == "string",
+                "bool" or "boolean" => kind == "bool",
+                "int" or "int32" or "int64" or "long" or "integer" => kind is "int" or "long",
+                "double" or "float" or "number" => kind is "int" or "long" or "float",
+                "char" => kind is "string",
+                _ => true, // user-defined/enum/unknown types: leave to runtime/hooks
+            };
+            if (!ok)
+            {
+                string where = namedKey != null ? $"named argument '{namedKey}'" : $"argument {index + 1}";
+                string got = kind == "float" ? "float" : kind;
+                Error($"Attribute '{attrName}' {where} expects '{expectedName}', got {got}", line, column);
             }
         }
 
@@ -913,6 +1163,7 @@ namespace Contract.Compiler.Semantics
         {
             foreach (var contract in program.Contracts)
             {
+                _currentSourceFile = contract.SourceFile;
                 var attr = contract.Attributes.FirstOrDefault(a =>
                     a.Name.Equals("NativeBinding", StringComparison.OrdinalIgnoreCase)
                     || a.Name.Equals("ClrImport", StringComparison.OrdinalIgnoreCase)
@@ -944,7 +1195,7 @@ namespace Contract.Compiler.Semantics
                             if (string.Equals(bk, sTarget + "`1", StringComparison.OrdinalIgnoreCase)) { found = true; break; }
                         }
                         if (!found)
-                            _diagnostics.AddWarning($"ShadowBinding target '{sTarget}' is not a known host binding - runtime must provide it", attr.Line, attr.Column);
+                            _diagnostics.AddWarning($"ShadowBinding target '{sTarget}' is not a known host binding - runtime must provide it", attr.Line, attr.Column, contract.SourceFile);
                     }
                     continue;
                 }
@@ -962,16 +1213,16 @@ namespace Contract.Compiler.Semantics
                 // remain pure static facades. Only flag fields/ctors that
                 // clash with a facade that cannot host them.
                 if (contract.Fields.Count > 0 && !attr.Name.Equals("ClrImport", StringComparison.OrdinalIgnoreCase))
-                    _diagnostics.AddError($"Native-import contract '{contract.Name}' cannot have fields", contract.Line, contract.Column);
+                    Error($"Native-import contract '{contract.Name}' cannot have fields", contract.Line, contract.Column);
                 if (contract.Constructors.Count > 0 && !attr.Name.Equals("ClrImport", StringComparison.OrdinalIgnoreCase))
-                    _diagnostics.AddError($"Native-import contract '{contract.Name}' cannot declare constructors", contract.Line, contract.Column);
+                    Error($"Native-import contract '{contract.Name}' cannot declare constructors", contract.Line, contract.Column);
 
                 foreach (var member in contract.Members)
                 {
                     if (member is FunctionDeclaration func)
                     {
                         if (func.Body != null && func.Body.Statements.Count > 0)
-                            _diagnostics.AddError($"Native-import method '{contract.Name}.{func.Name}' must have an empty body", func.Line, func.Column);
+                            Error($"Native-import method '{contract.Name}.{func.Name}' must have an empty body", func.Line, func.Column);
                     }
                 }
 
@@ -1009,7 +1260,7 @@ namespace Contract.Compiler.Semantics
         {
             if (!_symbolTable.IsBoundModule(bindingName))
             {
-                _diagnostics.AddError(
+                Error(
                     $"NativeBinding module '{bindingName}' is not a registered binding (check bindingAssemblies)",
                     attr.Line, attr.Column);
                 return;
@@ -1030,7 +1281,7 @@ namespace Contract.Compiler.Semantics
             {
                 if (member is not FunctionDeclaration func) continue;
                 if (!_symbolTable.TryGetMethod(bindingName, func.Name, out _))
-                    _diagnostics.AddError($"Native binding '{bindingName}' has no method named '{func.Name}'", func.Line, func.Column);
+                    Error($"Native binding '{bindingName}' has no method named '{func.Name}'", func.Line, func.Column);
             }
         }
 
@@ -1104,14 +1355,21 @@ namespace Contract.Compiler.Semantics
                 var fullPath = Path.Combine(sourceDir ?? ".", assemblyPath);
                 if (!File.Exists(fullPath))
                 {
-                    _diagnostics.AddError(
+                    Error(
                         $"ClrImport assembly '{assemblyPath}' not found in source directory '{sourceDir}'",
                         attr.Line, attr.Column, contract.SourceFile);
                     return;
                 }
                 try
                 {
-                    var assembly = System.Reflection.Assembly.LoadFrom(fullPath);
+                    var assembly = _metadata?.LoadFromPath(fullPath);
+                    if (assembly == null)
+                    {
+                        _diagnostics.AddWarning(
+                            $"ClrImport could not load assembly '{assemblyPath}': metadata not available",
+                            attr.Line, attr.Column, contract.SourceFile);
+                        return;
+                    }
                     clrType = ResolveWithTickFallback(assembly, effectiveClrName) ?? assembly.GetType(clrTypeName);
                 }
                 catch (Exception ex)
@@ -1155,14 +1413,14 @@ namespace Contract.Compiler.Semantics
 
                 if (overloads.Count == 0)
                 {
-                    _diagnostics.AddError($"ClrImport type '{clrTypeName}' has no public {(isInstance ? "instance" : "static")} method named '{func.Name}'", func.Line, func.Column);
+                    Error($"ClrImport type '{clrTypeName}' has no public {(isInstance ? "instance" : "static")} method named '{func.Name}'", func.Line, func.Column);
                     continue;
                 }
 
                 if (!overloads.Any(m => m.GetParameters().Length == func.Parameters.Count))
                 {
                     var arities = string.Join(" or ", overloads.Select(m => m.GetParameters().Length.ToString()).Distinct());
-                    _diagnostics.AddError(
+                    Error(
                         $"ClrImport method '{clrTypeName}.{func.Name}' takes {arities} argument(s), got {func.Parameters.Count}",
                         func.Line, func.Column);
                     continue;
@@ -1177,21 +1435,26 @@ namespace Contract.Compiler.Semantics
                     .ToList();
                 if (ctors.Count == 0)
                 {
-                    _diagnostics.AddError($"ClrImport type '{clrTypeName}' has no public constructor", ctor.Line, ctor.Column);
+                    Error($"ClrImport type '{clrTypeName}' has no public constructor", ctor.Line, ctor.Column);
                     continue;
                 }
                 if (!ctors.Any(c => c.GetParameters().Length == ctor.Parameters.Count))
                 {
                     var arities = string.Join(" or ", ctors.Select(c => c.GetParameters().Length.ToString()).Distinct());
-                    _diagnostics.AddError(
+                    Error(
                         $"ClrImport constructor '{clrTypeName}' takes {arities} argument(s), got {ctor.Parameters.Count}",
                         ctor.Line, ctor.Column);
                 }
             }
         }
 
-        private static Type? ResolveClrTypeWithFallback(string name)
+        private Type? ResolveClrTypeWithFallback(string name)
         {
+            if (_metadata != null)
+            {
+                var mt = _metadata.FindType(name);
+                if (mt != null) return mt;
+            }
             try { var t = Type.GetType(name); if (t != null) return t; } catch { }
             foreach (var suffix in new[] { ", System.Runtime", ", System.Private.CoreLib", ", mscorlib", ", System.Collections", ", netstandard" })
             {
@@ -1217,7 +1480,7 @@ namespace Contract.Compiler.Semantics
             return null;
         }
 
-        private static Type? TryResolveTickFallback(string name)
+        private Type? TryResolveTickFallback(string name)
         {
             if (name.Contains('`')) return null;
             // Try adding `1..`4 tick variants
@@ -1264,7 +1527,7 @@ namespace Contract.Compiler.Semantics
                     _usedTypes.Add(ResolveTypeName(pn.Name));
                 if (!param.Type.IsEmpty && !IsValidTypeInContext(param.Type))
                 {
-                    _diagnostics.AddError($"Unknown type '{param.Type}' for parameter '{param.Name}'", param.Line, param.Column);
+                    Error($"Unknown type '{param.Type}' for parameter '{param.Name}'", param.Line, param.Column);
                 }
                 DeclareVariable(param.Name, param.Type, param.Line, param.Column, trackUsage: false);
             }
@@ -1302,7 +1565,7 @@ namespace Contract.Compiler.Semantics
                     _usedTypes.Add(ResolveTypeName(pn.Name));
                 if (!IsValidTypeInContext(param.Type))
                 {
-                    _diagnostics.AddError($"Unknown type '{param.Type}' for parameter '{param.Name}'", param.Line, param.Column);
+                    Error($"Unknown type '{param.Type}' for parameter '{param.Name}'", param.Line, param.Column);
                 }
                 DeclareVariable(param.Name, param.Type, param.Line, param.Column, trackUsage: false);
             }
@@ -1312,7 +1575,7 @@ namespace Contract.Compiler.Semantics
             {
                 if (func.Parameters.Count > 1)
                 {
-                    _diagnostics.AddError("Entry point 'Main' may take at most one parameter (a string[] of command-line arguments)", func.Line, func.Column);
+                    Error("Entry point 'Main' may take at most one parameter (a string[] of command-line arguments)", func.Line, func.Column);
                 }
                 else if (func.Parameters.Count == 1)
                 {
@@ -1322,7 +1585,7 @@ namespace Contract.Compiler.Semantics
                         && en.Name.Equals("string", StringComparison.OrdinalIgnoreCase);
                     if (!isStringArray)
                     {
-                        _diagnostics.AddError("Entry point 'Main' parameter must be of type 'string[]'", p.Line, p.Column);
+                        Error("Entry point 'Main' parameter must be of type 'string[]'", p.Line, p.Column);
                     }
                 }
             }
@@ -1333,7 +1596,7 @@ namespace Contract.Compiler.Semantics
                     _usedTypes.Add(ResolveTypeName(rn.Name));
                 if (!IsValidTypeInContext(func.ReturnType))
                 {
-                    _diagnostics.AddError($"Unknown return type '{func.ReturnType}' for function '{func.Name}'", func.Line, func.Column);
+                    Error($"Unknown return type '{func.ReturnType}' for function '{func.Name}'", func.Line, func.Column);
                 }
             }
 
@@ -1355,7 +1618,7 @@ namespace Contract.Compiler.Semantics
             EndFunctionFrame();
         }
 
-        private void DeclareVariable(string name, TypeDescriptor type, int line, int column, bool trackUsage = true, bool warnOnShadow = true, bool isMutable = true)
+        private void DeclareVariable(string name, TypeDescriptor type, int line, int column, bool trackUsage = true, bool warnOnShadow = true, bool isMutable = true, bool suppressTypeValidation = false)
         {
             // Resolve short/dotted type names through namespaces/imports so
             // annotations like `var t: Terminal.Terminal` validate and match
@@ -1367,15 +1630,15 @@ namespace Contract.Compiler.Semantics
                     type = new TypeDescriptor.Named(resolved);
             }
 
-            if (!IsValidTypeInContext(type))
+            if (!suppressTypeValidation && !IsValidTypeInContext(type))
             {
-                _diagnostics.AddError($"Unknown type '{type}'", line, column);
+                Error($"Unknown type '{type}'", line, column);
             }
 
             var currentScope = _scopes.Peek();
             if (currentScope.ContainsKey(name))
             {
-                _diagnostics.AddError($"Variable '{name}' is already defined in this scope.", line, column);
+                Error($"Variable '{name}' is already defined in this scope.", line, column);
             }
             else
             {
@@ -1409,9 +1672,14 @@ namespace Contract.Compiler.Semantics
             return false;
         }
 
+        /// <summary>Adds an error attributed to the file currently being analyzed,
+        /// unless the call site names a file explicitly.</summary>
+        private void Error(string message, int line, int column, string? sourceFile = null)
+            => _diagnostics.AddError(message, line, column, sourceFile ?? _currentSourceFile ?? _mainSourceFile, code: "CT3000");
+
         /// <summary>Adds a warning attributed to the file currently being analyzed.</summary>
         private void Warn(string message, int line, int column)
-            => _diagnostics.AddWarning(message, line, column, _currentSourceFile);
+            => _diagnostics.AddWarning(message, line, column, _currentSourceFile, code: "CT4000");
 
         // ── Function-local usage frames (unused locals, missing returns) ──
 
@@ -1542,13 +1810,15 @@ namespace Contract.Compiler.Semantics
                 case VariableDeclaration varDecl:
                     // Analyze the initializer first so calls get symbol-linked and
                     // their return types are available for inference.
+                    bool hadExplicitType = !varDecl.Type.IsEmpty;
+                    int initializerErrors = _diagnostics.ErrorCount;
                     if (varDecl.Initializer != null)
                         AnalyzeExpression(varDecl.Initializer);
                     else if (!varDecl.IsMutable && varDecl.Type.IsEmpty)
                     {
                         // Immutable variables without explicit type MUST have initializer
                         // to infer the type. Mutable variables can be uninitialized.
-                        _diagnostics.AddError(
+                        Error(
                             $"Variable '{varDecl.Name}' requires an initializer to infer its type (or use explicit type annotation)",
                             varDecl.Line, varDecl.Column);
                     }
@@ -1568,7 +1838,7 @@ namespace Contract.Compiler.Semantics
                         }
                         else
                         {
-                            _diagnostics.AddError(
+                            Error(
                                 $"Cannot destructure a value of type '{(tupleType?.ToString() ?? "unknown")}' — expected a tuple return",
                                 varDecl.Line, varDecl.Column);
                         }
@@ -1593,10 +1863,15 @@ namespace Contract.Compiler.Semantics
 
                     if (varDecl.Type.IsEmpty)
                     {
-                        _diagnostics.AddError($"Variable '{varDecl.Name}' must have an explicit type (using 'var name: type').", varDecl.Line, varDecl.Column);
+                        Error($"Variable '{varDecl.Name}' must have an explicit type (using 'var name: type').", varDecl.Line, varDecl.Column);
                     }
 
-                    DeclareVariable(varDecl.Name, varDecl.Type, varDecl.Line, varDecl.Column, isMutable: varDecl.IsMutable);
+                    // An inferred type came from a broken initializer — the
+                    // initializer's own diagnostic already explains the problem;
+                    // don't add a second "Unknown type" cascade here.
+                    bool typeCameFromBrokenInitializer = !hadExplicitType && _diagnostics.ErrorCount > initializerErrors;
+                    DeclareVariable(varDecl.Name, varDecl.Type, varDecl.Line, varDecl.Column,
+                        isMutable: varDecl.IsMutable, suppressTypeValidation: typeCameFromBrokenInitializer);
                     break;
                 case IfStatement ifStmt:
                     AnalyzeConditionWarnings("if", ifStmt.Condition, ifStmt.Line, ifStmt.Column);
@@ -1731,90 +2006,106 @@ namespace Contract.Compiler.Semantics
         // ── for-in iteration (FEATURE_PROPOSALS §5) ────────────────────
 
         /// <summary>
-        /// Analyzes <c>for x in iterable</c>: scopes the loop variable to the
-        /// loop, resolves the iterable's element type (array / List / Dict),
-        /// and records it for codegen's index-protocol selection.
+        /// Analyzes <c>for x in iterable</c> (and the colon <c>foreach</c> form,
+        /// which parses to the same node): scopes the loop variable to the
+        /// loop, resolves the iterable's element type, and records the
+        /// iteration protocol for codegen. Protocols, in order: array index
+        /// loop, string characters, builtin List/Dict fast paths, then the
+        /// .NET-foreach-style enumerator pattern — any contract with
+        /// <c>GetEnumerator()</c> returning a contract with
+        /// <c>MoveNext() -&gt; bool</c> and <c>Current()</c>. The prelude
+        /// <c>Range</c> type and <c>Dict&lt;K,V&gt;</c>'s
+        /// <c>KeyValuePair&lt;K,V&gt;</c> elements flow through the same
+        /// machinery as user types. The <c>(k, v)</c> pair form binds
+        /// <c>element.Key</c>/<c>element.Value</c> (fields on the element type).
         /// </summary>
         private void AnalyzeForInStatement(ForInStatement stmt)
         {
             _scopes.Push(new Dictionary<string, VariableDeclaration>());
             _varMutability.Push(new Dictionary<string, bool>());
 
-            // Ranges never reach InferType as a collection — they desugar to a
-            // C-style loop producing ints.
-            if (stmt.Iterable is not RangeExpression)
-                AnalyzeExpression(stmt.Iterable);
-            var iterType = stmt.Iterable is RangeExpression ? new TypeDescriptor.Named("int") : InferType(stmt.Iterable);
+            AnalyzeExpression(stmt.Iterable);
+            var iterType = InferType(stmt.Iterable) ?? TypeDescriptor.Empty;
+            stmt.IterableType = iterType;
 
             TypeDescriptor? elem = null;
-            TypeDescriptor? valueElem = null;
-            bool isDict = false;
+            bool pairForm = stmt.ValueVariable != null;
 
-            if (stmt.Iterable is RangeExpression range)
+            void PairFormError(string what)
             {
-                AnalyzeExpression(range.Start);
-                AnalyzeExpression(range.End);
-                if (range.Step != null)
-                    AnalyzeExpression(range.Step);
-                elem = new TypeDescriptor.Named("int");
-                if (stmt.ValueVariable != null)
-                {
-                    _diagnostics.AddError("Ranges produce single values — use 'for x in range'", stmt.Line, stmt.Column);
-                }
+                Error(
+                    $"The (key, value) pair form requires elements with Key and Value fields — {what}",
+                    stmt.Line, stmt.Column);
             }
-            else             switch (iterType)
+
+            switch (iterType)
             {
                 case TypeDescriptor.ArrayOf arr:
+                    stmt.Kind = IterationKind.Array;
                     elem = arr.Element;
-                    stmt.IsArray = true;
+                    if (pairForm)
+                        PairFormError("arrays iterate their elements directly — use 'for x in arr'");
+                    break;
+
+                case TypeDescriptor.Named named when named.IsString:
+                    stmt.Kind = IterationKind.StringChars;
+                    elem = new TypeDescriptor.Named("string");
+                    if (pairForm)
+                        PairFormError("a string iterates its characters — use 'for c in str'");
                     break;
 
                 case TypeDescriptor.GenericInstance g:
-                    string shortName = g.Name.Contains('.') ? g.Name[(g.Name.LastIndexOf('.') + 1)..] : g.Name;
-                    if (shortName.Equals("List", StringComparison.OrdinalIgnoreCase))
                     {
-                        if (stmt.ValueVariable != null)
+                        string shortName = g.Name.Contains('.') ? g.Name[(g.Name.LastIndexOf('.') + 1)..] : g.Name;
+                        if (shortName.Equals("List", StringComparison.OrdinalIgnoreCase)
+                            && FindContract(g.Name) == null)
                         {
-                            _diagnostics.AddError(
-                                "The (key, value) pair form only iterates Dict — use 'for x in list' over a List",
-                                stmt.Line, stmt.Column);
+                            stmt.Kind = IterationKind.List;
+                            if (pairForm)
+                            {
+                                Error(
+                                    "The (key, value) pair form only iterates Dict — use 'for x in list' over a List",
+                                    stmt.Line, stmt.Column);
+                            }
+                            elem = g.Arguments.Count > 0 ? g.Arguments[0] : TypeDescriptor.Empty;
                         }
-                        elem = g.Arguments.Count > 0 ? g.Arguments[0] : TypeDescriptor.Empty;
-                    }
-                    else if (shortName.Equals("Dict", StringComparison.OrdinalIgnoreCase))
-                    {
-                        if (stmt.ValueVariable == null)
+                        else if (shortName.Equals("Dict", StringComparison.OrdinalIgnoreCase)
+                            && FindContract(g.Name) == null)
                         {
-                            _diagnostics.AddError(
-                                "Iterating a Dict requires the pair form — use 'for (key, value) in dict'",
-                                stmt.Line, stmt.Column);
+                            // A Dict enumerates KeyValuePair<K, V>: the single-var
+                            // form binds the pair, the pair form unpacks it.
+                            stmt.Kind = IterationKind.Dict;
+                            var keyType = g.Arguments.Count > 0 ? g.Arguments[0] : TypeDescriptor.Empty;
+                            var valType = g.Arguments.Count > 1 ? g.Arguments[1] : TypeDescriptor.Empty;
+                            stmt.ResolvedKeyType = keyType;
+                            stmt.ResolvedValueType = valType;
+                            stmt.KeyFieldContractName = "KeyValuePair";
+                            stmt.ValueFieldContractName = "KeyValuePair";
+                            elem = new TypeDescriptor.GenericInstance(
+                                "KeyValuePair",
+                                new List<TypeDescriptor> { keyType, valType });
                         }
-                        isDict = true;
-                        elem = g.Arguments.Count > 0 ? g.Arguments[0] : TypeDescriptor.Empty;
-                        valueElem = g.Arguments.Count > 1 ? g.Arguments[1] : TypeDescriptor.Empty;
-                    }
-                    else
-                    {
-                        _diagnostics.AddError(
-                            $"Cannot iterate '{iterType}' — for-in supports arrays, List<T>, and Dict<K, V>",
-                            stmt.Line, stmt.Column);
+                        else
+                        {
+                            elem = AnalyzeForInPattern(stmt, iterType, pairForm, PairFormError)
+                                ?? new TypeDescriptor.Named("object");
+                        }
                     }
                     break;
 
                 default:
-                    _diagnostics.AddError(
-                        $"Cannot iterate '{iterType?.ToString() ?? "unknown"}' — for-in supports arrays, List<T>, Dict<K, V>, and ranges",
-                        stmt.Line, stmt.Column);
+                    elem = AnalyzeForInPattern(stmt, iterType, pairForm, PairFormError)
+                        ?? new TypeDescriptor.Named("object");
                     break;
             }
 
             stmt.ResolvedElementType = elem ?? TypeDescriptor.Empty;
-            stmt.IsDictionary = isDict;
-            if (stmt.Iterable is RangeExpression) stmt.IsArray = false;
+            stmt.IsArray = stmt.Kind == IterationKind.Array;
+            stmt.IsDictionary = stmt.Kind == IterationKind.Dict;
 
             DeclareVariable(stmt.Variable, stmt.ResolvedElementType, stmt.Line, stmt.Column, warnOnShadow: false);
-            if (isDict && stmt.ValueVariable != null && valueElem != null)
-                DeclareVariable(stmt.ValueVariable, valueElem, stmt.Line, stmt.Column, warnOnShadow: false);
+            if (pairForm)
+                DeclareVariable(stmt.ValueVariable!, stmt.ResolvedValueType ?? new TypeDescriptor.Named("object"), stmt.Line, stmt.Column, warnOnShadow: false);
 
             AnalyzeStatement(stmt.Body);
 
@@ -1824,6 +2115,142 @@ namespace Contract.Compiler.Semantics
             _scopes.Pop();
             _varMutability.Pop();
         }
+
+        /// <summary>Finds the contract behind a (possibly generic) type descriptor.</summary>
+        private ContractDeclaration? FindContractForType(TypeDescriptor type)
+        {
+            return type switch
+            {
+                TypeDescriptor.Named n => FindContract(n.Name),
+                TypeDescriptor.GenericInstance g => FindContract(g.Name),
+                _ => null
+            };
+        }
+
+        /// <summary>
+        /// Resolves the enumerator-pattern protocol for an iterable type:
+        /// <c>GetEnumerator()</c> on the type, <c>MoveNext()</c>/<c>Current()</c>
+        /// on the returned enumerator contract, with generic type parameters
+        /// substituted from the iterable/enumerator instantiations. Records
+        /// everything codegen needs on the statement and returns the element
+        /// type (null when resolution failed; an error is already reported).
+        /// </summary>
+        private TypeDescriptor? AnalyzeForInPattern(
+            ForInStatement stmt,
+            TypeDescriptor iterType,
+            bool pairForm,
+            Action<string> pairFormError)
+        {
+            stmt.Kind = IterationKind.Pattern;
+
+            void Fail(string message)
+            {
+                Error(
+                    $"Cannot iterate '{iterType}' — {message}. Iteration requires an array, a string, List<T>, Dict<K, V>, a range, or a contract with GetEnumerator() returning an enumerator with MoveNext() -> bool and Current()",
+                    stmt.Line, stmt.Column);
+            }
+
+            var contract = FindContractForType(iterType);
+            if (contract == null)
+            {
+                Fail($"'{iterType}' is not a contract type");
+                return null;
+            }
+
+            var getEnum = FindMethodIncludingBase(contract, "GetEnumerator", instanceOnly: true, argCount: 0);
+            if (getEnum == null || getEnum.Parameters.Count != 0)
+            {
+                Fail($"'{contract.Name}' has no GetEnumerator()");
+                return null;
+            }
+            if (getEnum.ReturnType == null || getEnum.ReturnType.IsEmpty)
+            {
+                Fail($"'{contract.Name}.GetEnumerator()' must return an enumerator type");
+                return null;
+            }
+
+            // Substitute the iterable's own type parameters (Bag<T>.GetEnumerator
+            // returns BagEnum<T>) to get the concrete enumerator type.
+            var enumType = getEnum.ReturnType;
+            if (iterType is TypeDescriptor.GenericInstance iterGen && contract.IsGeneric)
+                enumType = SubstituteType(enumType, TypeParamMap(contract, iterGen));
+
+            var enumContract = FindContractForType(enumType);
+            if (enumContract == null)
+            {
+                Fail($"enumerator type '{enumType}' is not a contract type");
+                return null;
+            }
+
+            var moveNext = FindMethodIncludingBase(enumContract, "MoveNext", instanceOnly: true, argCount: 0);
+            if (moveNext == null || moveNext.Parameters.Count != 0)
+            {
+                Fail($"enumerator '{enumContract.Name}' has no MoveNext()");
+                return null;
+            }
+            if (moveNext.ReturnType is TypeDescriptor.Named mn
+                && !mn.Name.Equals("bool", StringComparison.OrdinalIgnoreCase))
+            {
+                Fail($"enumerator '{enumContract.Name}.MoveNext()' must return bool");
+                return null;
+            }
+
+            var current = FindMethodIncludingBase(enumContract, "Current", instanceOnly: true, argCount: 0);
+            if (current == null || current.Parameters.Count != 0)
+            {
+                Fail($"enumerator '{enumContract.Name}' has no Current()");
+                return null;
+            }
+            if (current.ReturnType == null)
+            {
+                Fail($"enumerator '{enumContract.Name}.Current()' must declare a return type");
+                return null;
+            }
+
+            // Element type: Current()'s return with the enumerator's own type
+            // parameters substituted from the concrete enumerator type.
+            var elem = current.ReturnType;
+            if (enumType is TypeDescriptor.GenericInstance enumGen && enumContract.IsGeneric)
+                elem = SubstituteType(elem, TypeParamMap(enumContract, enumGen));
+
+            stmt.EnumeratorType = enumType;
+            stmt.GetEnumeratorContractName = getEnum.ContractName ?? contract.FullName;
+            stmt.EnumeratorContractName = DeclaringContractName(enumContract, current);
+
+            if (pairForm)
+            {
+                var elemContract = FindContractForType(elem);
+                if (elemContract == null)
+                {
+                    pairFormError($"element type '{elem}' is not a contract with Key/Value fields");
+                    return elem;
+                }
+
+                var keyDecl = FindFieldDeclaringContract(elemContract, "Key", staticOnly: false);
+                var valDecl = FindFieldDeclaringContract(elemContract, "Value", staticOnly: false);
+                if (keyDecl == null || valDecl == null)
+                {
+                    pairFormError($"'{elemContract.Name}' has no Key/Value fields — enumerate KeyValuePair<K, V> (like Dict<K, V> does) or use the single-variable form");
+                    return elem;
+                }
+
+                IReadOnlyDictionary<string, TypeDescriptor> elemMap = new Dictionary<string, TypeDescriptor>();
+                if (elem is TypeDescriptor.GenericInstance elemGen && elemContract.IsGeneric)
+                    elemMap = TypeParamMap(elemContract, elemGen);
+
+                var keyField = keyDecl.Fields.FirstOrDefault(f => f.Name == "Key");
+                var valField = valDecl.Fields.FirstOrDefault(f => f.Name == "Value");
+                stmt.ResolvedKeyType = keyField != null ? SubstituteType(keyField.Type, elemMap) : TypeDescriptor.Empty;
+                stmt.ResolvedValueType = valField != null ? SubstituteType(valField.Type, elemMap) : TypeDescriptor.Empty;
+                stmt.KeyFieldContractName = keyDecl.FullName;
+                stmt.ValueFieldContractName = valDecl.FullName;
+            }
+
+            return elem;
+        }
+
+        private static string DeclaringContractName(ContractDeclaration fallback, FunctionDeclaration fn)
+            => fn.ContractName ?? fallback.FullName;
 
         // ── Match expressions (FEATURE_PROPOSALS §1, §2) ───────────────
 
@@ -1888,7 +2315,7 @@ namespace Contract.Compiler.Semantics
                         {
                             if (sumBase == null)
                             {
-                                _diagnostics.AddError(
+                                Error(
                                     $"Variant pattern '{vp.VariantName}(' requires a match over a sum type (declared with 'type ... {{ ... }}')",
                                     vp.Line, vp.Column);
                                 break;
@@ -1896,7 +2323,7 @@ namespace Contract.Compiler.Semantics
                             int idx = sumBase.SumVariants.IndexOf(vp.VariantName);
                             if (idx < 0)
                             {
-                                _diagnostics.AddError(
+                                Error(
                                     $"'{vp.VariantName}' is not a variant of sum type '{sumBase.Name}'",
                                     vp.Line, vp.Column);
                                 break;
@@ -1911,7 +2338,7 @@ namespace Contract.Compiler.Semantics
                             var fields = variantContract.Fields.Where(f => !f.IsStatic).ToList();
                             if (vp.Arguments.Count > fields.Count)
                             {
-                                _diagnostics.AddError(
+                                Error(
                                     $"Variant '{vp.VariantName}' has {fields.Count} field(s), but the pattern binds {vp.Arguments.Count}",
                                     vp.Line, vp.Column);
                             }
@@ -1928,10 +2355,10 @@ namespace Contract.Compiler.Semantics
                                         arm.BoundNames[b.Name] = fieldType;
                                         break;
                                     case VariantPattern nested:
-                                        _diagnostics.AddError("Nested variant patterns are not supported yet", sub.Line, sub.Column);
+                                        Error("Nested variant patterns are not supported yet", sub.Line, sub.Column);
                                         break;
                                     case LiteralPattern litSub:
-                                        _diagnostics.AddError("Literal patterns inside variants are not supported yet", litSub.Line, litSub.Column);
+                                        Error("Literal patterns inside variants are not supported yet", litSub.Line, litSub.Column);
                                         break;
                                 }
                                 vp.BoundFields.Add(fields[i].Name);
@@ -1973,7 +2400,7 @@ namespace Contract.Compiler.Semantics
                 var missing = sumBase.SumVariants.Where(v => !coveredVariants.Contains(v)).ToList();
                 if (missing.Count > 0)
                 {
-                    _diagnostics.AddError(
+                    Error(
                         $"Non-exhaustive match over '{sumBase.Name}' — no arm covers: {string.Join(", ", missing)}" +
                         " (add arms for every variant or a '_' catch-all)",
                         match.Line, match.Column);
@@ -2014,7 +2441,7 @@ namespace Contract.Compiler.Semantics
                             // local resolves to the field — reject constants.
                             if (!IsVariableDefined(assignTarget.Name) && IsCurrentContractConstField(assignTarget.Name))
                             {
-                                _diagnostics.AddError(
+                                Error(
                                     $"Cannot assign to constant '{assignTarget.Name}' — comptime constants are immutable",
                                     assignTarget.Line, assignTarget.Column);
                             }
@@ -2024,7 +2451,7 @@ namespace Contract.Compiler.Semantics
                             {
                                 // Assigning to a bare instance field needs a
                                 // `this` receiver — impossible in a static method.
-                                _diagnostics.AddError(
+                                Error(
                                     $"Cannot assign to instance field '{assignTarget.Name}' without an instance: " +
                                     "this static context has no `this` receiver. Use an explicit instance " +
                                     "(e.g. obj.Field = v) or declare the field `static` if it should be shared.",
@@ -2037,7 +2464,7 @@ namespace Contract.Compiler.Semantics
                         }
                         else if (IsVariableDefined(assignTarget.Name) && !IsVariableMutable(assignTarget.Name))
                         {
-                            _diagnostics.AddError(
+                            Error(
                                 $"Cannot assign to 'let' variable '{assignTarget.Name}' — it is immutable. Use 'var' instead.",
                                 assignTarget.Line, assignTarget.Column);
                         }
@@ -2050,7 +2477,7 @@ namespace Contract.Compiler.Semantics
                             // Bare assignment must target a local or a field of
                             // the CURRENT contract — reaching into another
                             // contract's field without `this` is an error.
-                            _diagnostics.AddError($"Undefined variable: '{assignTarget.Name}'", assignTarget.Line, assignTarget.Column);
+                            Error($"Undefined variable: '{assignTarget.Name}'", assignTarget.Line, assignTarget.Column);
                         }
                         bin.ResolvedType = InferType(bin);
                         break;
@@ -2068,7 +2495,7 @@ namespace Contract.Compiler.Semantics
                             // (Config.VERSION = 2 / Config.VERSION += 1).
                             if (IsConstField(writeOwner, memWrite.Property))
                             {
-                                _diagnostics.AddError(
+                                Error(
                                     $"Cannot assign to constant '{writeOwner.Name}.{memWrite.Property}' — comptime constants are immutable",
                                     memWrite.Line, memWrite.Column);
                             }
@@ -2086,7 +2513,7 @@ namespace Contract.Compiler.Semantics
                     {
                         AnalyzeExpression(bin.Left);
                         AnalyzeExpression(bin.Right);
-                        _diagnostics.AddError(
+                        Error(
                             $"Cannot assign to constant '{constCompound.Name}' — comptime constants are immutable",
                             constCompound.Line, constCompound.Column);
                         bin.ResolvedType = InferType(bin);
@@ -2101,7 +2528,7 @@ namespace Contract.Compiler.Semantics
                     {
                         AnalyzeExpression(bin.Left);
                         AnalyzeExpression(bin.Right);
-                        _diagnostics.AddError(
+                        Error(
                             $"Cannot assign to 'let' variable '{compoundTarget.Name}' — it is immutable. Use 'var' instead.",
                             compoundTarget.Line, compoundTarget.Column);
                         bin.ResolvedType = InferType(bin);
@@ -2135,7 +2562,7 @@ namespace Contract.Compiler.Semantics
                     {
                         if (resolvedFn.Parameters.Count != call.Arguments.Count)
                         {
-                            _diagnostics.AddError(
+                            Error(
                                 $"Function '{resolvedFn.Name}' expects {resolvedFn.Parameters.Count} argument(s), got {call.Arguments.Count}",
                                 call.Line, call.Column);
                         }
@@ -2151,7 +2578,7 @@ namespace Contract.Compiler.Semantics
                     {
                         if (!_symbolTable.TryGetMethod(scoped.Module, scoped.Member, out _))
                         {
-                            _diagnostics.AddError($"Member '{scoped.Member}' not found in module '{scoped.Module}'", scoped.Line, scoped.Column);
+                            Error($"Member '{scoped.Member}' not found in module '{scoped.Module}'", scoped.Line, scoped.Column);
                         }
                     }
                     else if (IsEnumType(scoped.Module))
@@ -2159,7 +2586,7 @@ namespace Contract.Compiler.Semantics
                         _usedTypes.Add(FindEnum(scoped.Module)?.FullName ?? scoped.Module);
                         if (!IsEnumMember(scoped.Module, scoped.Member))
                         {
-                            _diagnostics.AddError($"'{scoped.Member}' is not a member of enum '{scoped.Module}'", scoped.Line, scoped.Column);
+                            Error($"'{scoped.Member}' is not a member of enum '{scoped.Module}'", scoped.Line, scoped.Column);
                         }
                     }
                     else if (_symbolTable.IsUserContract(scoped.Module))
@@ -2182,13 +2609,13 @@ namespace Contract.Compiler.Semantics
                                 : null;
                             if (cm == null || !cm.IsStatic)
                             {
-                                _diagnostics.AddError($"Member '{scoped.Member}' not found in contract '{scoped.Module}'", scoped.Line, scoped.Column);
+                                Error($"Member '{scoped.Member}' not found in contract '{scoped.Module}'", scoped.Line, scoped.Column);
                             }
                             else
                             {
                                 if (!IsAccessibleFrom(cm.Access, cm.ContractName ?? ""))
                                 {
-                                    _diagnostics.AddError(
+                                    Error(
                                         $"Method '{cm.ContractName}.{scoped.Member}' is {AccessName(cm.Access)} — not accessible from '{_currentContractName}'",
                                         scoped.Line, scoped.Column);
                                 }
@@ -2198,7 +2625,7 @@ namespace Contract.Compiler.Semantics
                     }
                     else
                     {
-                        _diagnostics.AddError($"Undefined module: '{scoped.Module}'", scoped.Line, scoped.Column);
+                        Error($"Undefined module: '{scoped.Module}'", scoped.Line, scoped.Column);
                     }
                     break;
                 case MemberExpression mem:
@@ -2221,7 +2648,7 @@ namespace Contract.Compiler.Semantics
                             {
                                 if (!IsEnumMember(typePath, mem.Property))
                                 {
-                                    _diagnostics.AddError($"'{mem.Property}' is not a member of enum '{typePath}'", mem.Line, mem.Column);
+                                    Error($"'{mem.Property}' is not a member of enum '{typePath}'", mem.Line, mem.Column);
                                 }
                             }
                             else if (FindContract(typePath) is { } staticOwner)
@@ -2241,7 +2668,7 @@ namespace Contract.Compiler.Semantics
                         _usedTypes.Add(FindEnum(GetMemberObjectName(mem))?.FullName ?? GetMemberObjectName(mem));
                         if (!IsEnumMember(GetMemberObjectName(mem), mem.Property))
                         {
-                            _diagnostics.AddError($"'{mem.Property}' is not a member of enum '{GetMemberObjectName(mem)}'", mem.Line, mem.Column);
+                            Error($"'{mem.Property}' is not a member of enum '{GetMemberObjectName(mem)}'", mem.Line, mem.Column);
                         }
                     }
                     else
@@ -2289,7 +2716,7 @@ namespace Contract.Compiler.Semantics
                         && !IsVariableDefined(id.Name)
                         && IsInstanceFieldOfCurrentContract(id.Name))
                     {
-                        _diagnostics.AddError(
+                        Error(
                             $"'{id.Name}' is an instance field but is read here without an instance: " +
                             "this static context has no `this` receiver. Access it via an instance " +
                             "(e.g. obj.Field) or declare it a `static` field if it should be shared.",
@@ -2303,7 +2730,7 @@ namespace Contract.Compiler.Semantics
                         && !IsContractField(id.Name)
                         && !IsEnumType(id.Name))
                     {
-                        _diagnostics.AddError($"Undefined variable: '{id.Name}'", id.Line, id.Column);
+                        Error($"Undefined variable: '{id.Name}'", id.Line, id.Column);
                     }
                     break;
                 case LiteralExpression _:
@@ -2326,9 +2753,13 @@ namespace Contract.Compiler.Semantics
                     AnalyzeExpression(ifExpr.ThenBranch);
                     AnalyzeExpression(ifExpr.ElseBranch);
                     break;
-                case RangeExpression:
-                    // Only produced inside for-in headers; analyzed there.
-                    _diagnostics.AddError("Ranges are only valid in a 'for x in a..b' header", expression.Line, expression.Column);
+                case RangeExpression rangeExpr:
+                    // A range is a Range value (prelude contract); analyze its
+                    // bounds and optional step wherever it appears.
+                    AnalyzeExpression(rangeExpr.Start);
+                    AnalyzeExpression(rangeExpr.End);
+                    if (rangeExpr.Step != null)
+                        AnalyzeExpression(rangeExpr.Step);
                     break;
                 case MatchExpression match:
                     AnalyzeMatchExpression(match);
@@ -2338,7 +2769,7 @@ namespace Contract.Compiler.Semantics
                     // Validate the type name
                     if (!_typeRegistry.IsValidTypeName(isExpr.TypeName) && !IsTypeParamInScope(isExpr.TypeName))
                     {
-                        _diagnostics.AddWarning($"Unknown type '{isExpr.TypeName}' in type check", isExpr.Line, isExpr.Column);
+                        Warn($"Unknown type '{isExpr.TypeName}' in type check", isExpr.Line, isExpr.Column);
                     }
                     // Pattern variable: `x is Type varName` binds varName as Type in this scope
                     if (isExpr.PatternVariable != null)
@@ -2351,7 +2782,7 @@ namespace Contract.Compiler.Semantics
                     AnalyzeExpression(asExpr.Value);
                     if (!_typeRegistry.IsValidTypeName(asExpr.TypeName) && !IsTypeParamInScope(asExpr.TypeName))
                     {
-                        _diagnostics.AddWarning($"Unknown type '{asExpr.TypeName}' in cast", asExpr.Line, asExpr.Column);
+                        Warn($"Unknown type '{asExpr.TypeName}' in cast", asExpr.Line, asExpr.Column);
                     }
                     break;
                 case NullCoalesceExpression ncExpr:
@@ -2378,18 +2809,18 @@ namespace Contract.Compiler.Semantics
                     {
                         if (!_typeRegistry.IsGenericType(newExpr.TypeName))
                         {
-                            _diagnostics.AddError($"Type '{newExpr.TypeName}' is not generic — cannot supply type arguments", newExpr.Line, newExpr.Column);
+                            Error($"Type '{newExpr.TypeName}' is not generic — cannot supply type arguments", newExpr.Line, newExpr.Column);
                         }
                         else if (newExpr.TypeArguments.Count != _typeRegistry.GetArity(newExpr.TypeName))
                         {
-                            _diagnostics.AddError(
+                            Error(
                                 $"Type '{newExpr.TypeName}' expects {_typeRegistry.GetArity(newExpr.TypeName)} type argument(s), got {newExpr.TypeArguments.Count}",
                                 newExpr.Line, newExpr.Column);
                         }
                         foreach (var ta in newExpr.TypeArguments)
                         {
                             if (!IsValidTypeInContext(ta))
-                                _diagnostics.AddError($"Unknown type argument '{ta}'", newExpr.Line, newExpr.Column);
+                                Error($"Unknown type argument '{ta}'", newExpr.Line, newExpr.Column);
                         }
                         _usedTypes.Add(newExpr.TypeName);
                     }
@@ -2398,12 +2829,12 @@ namespace Contract.Compiler.Semantics
                         AnalyzeExpression(newExpr.Size);
                         if (!_typeRegistry.IsValidTypeName(newExpr.TypeName) && !IsTypeParamInScope(newExpr.TypeName))
                         {
-                            _diagnostics.AddError($"Unknown type '{newExpr.TypeName}'", newExpr.Line, newExpr.Column);
+                            Error($"Unknown type '{newExpr.TypeName}'", newExpr.Line, newExpr.Column);
                         }
                     }
                     else if (!_typeRegistry.IsValidTypeName(newExpr.TypeName))
                     {
-                        _diagnostics.AddError($"Unknown type '{newExpr.TypeName}'", newExpr.Line, newExpr.Column);
+                        Error($"Unknown type '{newExpr.TypeName}'", newExpr.Line, newExpr.Column);
                     }
                     else if (_typeRegistry.IsGenericType(newExpr.TypeName)
                              && FindGenericContract(newExpr.TypeName) != null)
@@ -2414,7 +2845,7 @@ namespace Contract.Compiler.Semantics
                         var newContract = FindContract(newExpr.TypeName);
                         if (newContract == null || newContract.SumTypeOf == null)
                         {
-                            _diagnostics.AddError(
+                            Error(
                                 $"Generic contract '{newExpr.TypeName}' requires type arguments — use 'new {newExpr.TypeName}<...>(...)'",
                                 newExpr.Line, newExpr.Column);
                         }
@@ -2426,7 +2857,7 @@ namespace Contract.Compiler.Semantics
                         && nbContract.NativeBindingName != null
                         && !_symbolTable.TryGetMethod(nbContract.NativeBindingName, "Create", out _))
                     {
-                        _diagnostics.AddError($"Native binding '{nbContract.NativeBindingName}' has no method named 'Create' (required for 'new {newExpr.TypeName}')", newExpr.Line, newExpr.Column);
+                        Error($"Native binding '{nbContract.NativeBindingName}' has no method named 'Create' (required for 'new {newExpr.TypeName}')", newExpr.Line, newExpr.Column);
                     }
 
                     // Sum-type bases are never constructed directly — use a
@@ -2434,7 +2865,7 @@ namespace Contract.Compiler.Semantics
                     if (_contractsByName.TryGetValue(newExpr.TypeName, out var sumCheck)
                         && sumCheck.IsSumTypeBase)
                     {
-                        _diagnostics.AddError(
+                        Error(
                             $"'{sumCheck.Name}' is a sum type — create a variant instead (e.g. {sumCheck.Name}.{sumCheck.SumVariants.FirstOrDefault() ?? "Variant"}(...))",
                             newExpr.Line, newExpr.Column);
                     }
@@ -2444,7 +2875,7 @@ namespace Contract.Compiler.Semantics
                     else if (_contractsByName.TryGetValue(newExpr.TypeName, out var absCheck)
                              && absCheck.PendingAbstractMethods.Count > 0)
                     {
-                        _diagnostics.AddError(
+                        Error(
                             $"Cannot instantiate '{absCheck.Name}' — it does not implement: {string.Join(", ", absCheck.PendingAbstractMethods.Select(m => m.Name + "()"))}",
                             newExpr.Line, newExpr.Column);
                     }
@@ -2456,7 +2887,7 @@ namespace Contract.Compiler.Semantics
                         && ctorContract.Constructors.Count > 0
                         && !ctorContract.Constructors.Any(c => c.Parameters.Count == newExpr.Arguments.Count))
                     {
-                        _diagnostics.AddError(
+                        Error(
                             $"No constructor of '{newExpr.TypeName}' takes {newExpr.Arguments.Count} argument(s) — the constructor will not run and fields stay at their defaults",
                             newExpr.Line, newExpr.Column);
                     }
@@ -2468,11 +2899,18 @@ namespace Contract.Compiler.Semantics
                         var targetStruct = FindStruct(newExpr.TypeName);
                         if (targetStruct != null && newExpr.Arguments.Count > targetStruct.Fields.Count)
                         {
-                            _diagnostics.AddError(
+                            Error(
                                 $"'{newExpr.TypeName}' has {targetStruct.Fields.Count} field(s), but {newExpr.Arguments.Count} argument(s) were supplied — the extra argument(s) will be ignored",
                                 newExpr.Line, newExpr.Column);
                         }
                     }
+
+                    // Constructor arguments are ordinary expressions: analyze
+                    // them so nested calls get symbols (without this, a call
+                    // argument like new Box(m.Seven()) never resolves and
+                    // codegen emits nothing for it, corrupting the stack).
+                    foreach (var arg in newExpr.Arguments)
+                        AnalyzeExpression(arg);
                     break;
                 case LambdaExpression lambda:
                     // Validate annotated param types and analyze the body so
@@ -2482,7 +2920,7 @@ namespace Contract.Compiler.Semantics
                         string pt = i < lambda.ParameterTypes.Count ? lambda.ParameterTypes[i] : "";
                         if (!string.IsNullOrEmpty(pt) && !_typeRegistry.IsValidType(pt) && !IsTypeParamInScope(pt))
                         {
-                            _diagnostics.AddError($"Unknown type '{pt}' for lambda parameter '{lambda.Parameters[i]}'", lambda.Line, lambda.Column);
+                            Error($"Unknown type '{pt}' for lambda parameter '{lambda.Parameters[i]}'", lambda.Line, lambda.Column);
                         }
                     }
                     _scopes.Push(new Dictionary<string, VariableDeclaration>());
@@ -2588,7 +3026,7 @@ namespace Contract.Compiler.Semantics
                 var field = fieldDecl.Fields.First(f => f.Name == member);
                 if (!IsAccessibleFrom(field.Access, fieldDecl.Name))
                 {
-                    _diagnostics.AddError(
+                    Error(
                         $"Field '{fieldDecl.Name}.{member}' is {AccessName(field.Access)} — not accessible from '{_currentContractName}'",
                         line, column);
                 }
@@ -2600,7 +3038,7 @@ namespace Contract.Compiler.Semantics
             var method = FindMethodIncludingBase(ownerContract, member, instanceOnly: false);
             if (method != null && !IsAccessibleFrom(method.Access, method.ContractName ?? ""))
             {
-                _diagnostics.AddError(
+                Error(
                     $"Method '{method.ContractName}.{member}' is {AccessName(method.Access)} — not accessible from '{_currentContractName}'",
                     line, column);
             }
@@ -3050,7 +3488,7 @@ namespace Contract.Compiler.Semantics
 
             if (idx.Parameters.Count != indices.Count)
             {
-                _diagnostics.AddError(
+                Error(
                     $"Indexer '{owner.Name}' requires {idx.Parameters.Count} index argument(s), but {indices.Count} {Plural(indices.Count)} given",
                     line, column);
             }
@@ -3058,7 +3496,7 @@ namespace Contract.Compiler.Semantics
             if (idx.Access != AccessModifier.Public && idx.Access != AccessModifier.Default
                 && !IsAccessibleFrom(idx.Access, owner.Name))
             {
-                _diagnostics.AddError(
+                Error(
                     $"Indexer '{owner.Name}' is {AccessName(idx.Access)} — not accessible from '{_currentContractName}'",
                     line, column);
             }
@@ -3129,8 +3567,8 @@ namespace Contract.Compiler.Semantics
                 case SafeAccessExpression safeExpr:
                     return InferType(safeExpr.Object);
                 case RangeExpression:
-                    // Ranges only exist inside for-in headers.
-                    return new TypeDescriptor.Named("int");
+                    // A range expression produces a Range value (prelude contract).
+                    return new TypeDescriptor.Named("Range");
                 case IndexExpression indexExpr:
                     // arr[i] — the element type of the target's array type.
                     if (indexExpr.Target is IdentifierExpression targetId
@@ -3193,7 +3631,7 @@ namespace Contract.Compiler.Semantics
                 case CallExpression call:
                     if (call.Symbol is ExternalMethod em)
                     {
-                        return MapSystemTypeToLanguageType(em.Info.ReturnType);
+                        return MapSystemTypeToLanguageType(em.ReturnType);
                     }
                     // A resolved user function's declared return type (covers
                     // member calls like `obj.makeFn()` returning a function type).
@@ -3266,22 +3704,22 @@ namespace Contract.Compiler.Semantics
             return null;
         }
 
-        private static TypeDescriptor MapSystemTypeToLanguageType(System.Type t)
+        private static TypeDescriptor MapSystemTypeToLanguageType(MetadataTypeRef t)
         {
             if (t.IsArray)
             {
-                var elementType = t.GetElementType();
+                var elementType = t.ElementType;
                 return elementType != null
                     ? new TypeDescriptor.ArrayOf(MapSystemTypeToLanguageType(elementType))
                     : new TypeDescriptor.ArrayOf(new TypeDescriptor.Named("int"));
             }
-            if (t == typeof(string)) return new TypeDescriptor.Named("string");
-            if (t == typeof(object)) return new TypeDescriptor.Named("object");
-            if (t == typeof(bool)) return new TypeDescriptor.Named("bool");
-            if (t == typeof(double)) return new TypeDescriptor.Named("double");
-            if (t == typeof(float)) return new TypeDescriptor.Named("float");
-            if (t == typeof(long)) return new TypeDescriptor.Named("int64");
-            if (t == typeof(void)) return new TypeDescriptor.Named("void");
+            if (t.Is("System.String")) return new TypeDescriptor.Named("string");
+            if (t.Is("System.Object")) return new TypeDescriptor.Named("object");
+            if (t.Is("System.Boolean")) return new TypeDescriptor.Named("bool");
+            if (t.Is("System.Double")) return new TypeDescriptor.Named("double");
+            if (t.Is("System.Single")) return new TypeDescriptor.Named("float");
+            if (t.Is("System.Int64")) return new TypeDescriptor.Named("int64");
+            if (t.Is("System.Void")) return new TypeDescriptor.Named("void");
             return new TypeDescriptor.Named("int");
         }
 
@@ -3429,12 +3867,12 @@ namespace Contract.Compiler.Semantics
             {
                 if (!fn.IsGeneric)
                 {
-                    _diagnostics.AddError($"Function '{fn.Name}' is not generic — cannot supply type arguments", call.Line, call.Column);
+                    Error($"Function '{fn.Name}' is not generic — cannot supply type arguments", call.Line, call.Column);
                     return fn;
                 }
                 if (call.TypeArguments.Count != fn.TypeParameters.Count)
                 {
-                    _diagnostics.AddError(
+                    Error(
                         $"Function '{fn.Name}' expects {fn.TypeParameters.Count} type argument(s), got {call.TypeArguments.Count}",
                         call.Line, call.Column);
                     return fn;
@@ -3442,7 +3880,7 @@ namespace Contract.Compiler.Semantics
                 foreach (var ta in call.TypeArguments)
                 {
                     if (!IsValidTypeInContext(ta))
-                        _diagnostics.AddError($"Unknown type argument '{ta}'", call.Line, call.Column);
+                        Error($"Unknown type argument '{ta}'", call.Line, call.Column);
                 }
             }
 
@@ -3485,7 +3923,7 @@ namespace Contract.Compiler.Semantics
                 }
                 case CallExpression call:
                     if (call.Symbol is ExternalMethod em)
-                        return MapSystemTypeToLanguageType(em.Info.ReturnType);
+                        return MapSystemTypeToLanguageType(em.ReturnType);
                     if (call.Symbol is FunctionDeclaration fd && fd.ReturnType != null && !fd.ReturnType.IsEmpty)
                         return fd.ReturnType;
                     return null;
@@ -3562,7 +4000,7 @@ namespace Contract.Compiler.Semantics
                         {
                             if (!IsAccessibleFrom(member.Access, member.ContractName ?? ""))
                             {
-                                _diagnostics.AddError(
+                                Error(
                                     $"Method '{member.ContractName}.{methodName}' is {AccessName(member.Access)} — not accessible from '{_currentContractName}'",
                                     call.Line, call.Column);
                             }
@@ -3608,7 +4046,7 @@ namespace Contract.Compiler.Semantics
         /// True when an external method is public (external modules are only
         /// reachable through their public surface).
         /// </summary>
-        private static bool IsAccessibleFrom(ExternalMethod em) => em.Info.IsPublic;
+        private static bool IsAccessibleFrom(ExternalMethod em) => em.IsPublic;
 
         private void ResolveCall(CallExpression call)
         {
@@ -3671,7 +4109,7 @@ namespace Contract.Compiler.Semantics
                         // with `new`. (Stdlib modules resolve as ExternalMethod.)
                         if (moduleMethod is FunctionDeclaration udf && !udf.IsStatic)
                         {
-                            _diagnostics.AddError(
+                            Error(
                                 $"Instance method '{methodName}' cannot be called on type '{moduleName}' — create an instance with 'new {moduleName}()' first.",
                                 call.Line, call.Column);
                             return;
@@ -3703,7 +4141,7 @@ namespace Contract.Compiler.Semantics
                     {
                         if (!IsAccessibleFrom(inheritedStaticDot.Access, inheritedStaticDot.ContractName ?? ""))
                         {
-                            _diagnostics.AddError(
+                            Error(
                                 $"Method '{inheritedStaticDot.ContractName}.{methodName}' is {AccessName(inheritedStaticDot.Access)} — not accessible from '{_currentContractName}'",
                                 call.Line, call.Column);
                         }
@@ -3786,7 +4224,7 @@ namespace Contract.Compiler.Semantics
                                 return;
                             }
                         }
-                        _diagnostics.AddError($"External method '{moduleName}.{methodName}' not found.", call.Line, call.Column);
+                        Error($"External method '{moduleName}.{methodName}' not found.", call.Line, call.Column);
                         return;
                     }
 
@@ -3809,7 +4247,7 @@ namespace Contract.Compiler.Semantics
                             {
                                 if (!IsAccessibleFrom(member.Access, member.ContractName ?? ""))
                                 {
-                                    _diagnostics.AddError(
+                                    Error(
                                         $"Method '{member.ContractName}.{methodName}' is {AccessName(member.Access)} — not accessible from '{_currentContractName}'",
                                         call.Line, call.Column);
                                 }
@@ -3866,7 +4304,7 @@ namespace Contract.Compiler.Semantics
                             {
                                 if (!IsAccessibleFrom(member.Access, member.ContractName ?? ""))
                                 {
-                                    _diagnostics.AddError(
+                                    Error(
                                         $"Method '{member.ContractName}.{methodName}' is {AccessName(member.Access)} — not accessible from '{_currentContractName}'",
                                         call.Line, call.Column);
                                 }
@@ -3886,7 +4324,7 @@ namespace Contract.Compiler.Semantics
                             {
                                 if (!IsAccessibleFrom(member.Access, member.ContractName ?? ""))
                                 {
-                                    _diagnostics.AddError(
+                                    Error(
                                         $"Method '{member.ContractName}.{methodName}' is {AccessName(member.Access)} — not accessible from '{_currentContractName}'",
                                         call.Line, call.Column);
                                 }
@@ -3970,7 +4408,7 @@ namespace Contract.Compiler.Semantics
                         }
                     }
 
-                    _diagnostics.AddError($"External method '{className}.{methodName}' not found.", call.Line, call.Column);
+                    Error($"External method '{className}.{methodName}' not found.", call.Line, call.Column);
                 }
             }
             else if (call.Callee is ScopedAccessExpression scoped)
@@ -4004,7 +4442,7 @@ namespace Contract.Compiler.Semantics
                 {
                     if (!IsAccessibleFrom(inheritedStatic.Access, inheritedStatic.ContractName ?? ""))
                     {
-                        _diagnostics.AddError(
+                        Error(
                             $"Method '{inheritedStatic.ContractName}.{scoped.Member}' is {AccessName(inheritedStatic.Access)} — not accessible from '{_currentContractName}'",
                             call.Line, call.Column);
                     }
@@ -4022,7 +4460,7 @@ namespace Contract.Compiler.Semantics
                 // binding. Valid only inside a shadowed contract; host wins.
                 if (_currentContractName == null || !_symbolTable.IsShadowedModule(_currentContractName))
                 {
-                    _diagnostics.AddError(
+                    Error(
                         "'host' can only be used inside a contract marked <ShadowBinding(...)>",
                         call.Line, call.Column);
                     return;
@@ -4030,7 +4468,7 @@ namespace Contract.Compiler.Semantics
                 var shadowWire = _symbolTable.GetShadowWireName(_currentContractName);
                 if (shadowWire == null)
                 {
-                    _diagnostics.AddError(
+                    Error(
                         $"'{_currentContractName}' has no shadow target", call.Line, call.Column);
                     return;
                 }
@@ -4044,7 +4482,7 @@ namespace Contract.Compiler.Semantics
                     _usedTypes.Add(_currentContractName);
                     return;
                 }
-                _diagnostics.AddError(
+                Error(
                     $"Host method '{hostCall.MethodName}' not found on shadow target '{shortWire}'",
                     call.Line, call.Column);
             }
@@ -4054,13 +4492,13 @@ namespace Contract.Compiler.Semantics
                 bool isFunctionValue = ident.Name.StartsWith("__lambda_") || IsVariableDefined(ident.Name);
                 if (!_definedFunctions.Contains(ident.Name) && !isFunctionValue)
                 {
-                    _diagnostics.AddError($"Undefined function: '{ident.Name}'", call.Line, call.Column);
+                    Error($"Undefined function: '{ident.Name}'", call.Line, call.Column);
                 }
                 else if (!isFunctionValue && IsInvalidBareInstanceCall(ident.Name))
                 {
                     // An instance method called bare from a context that has no
                     // implicit `this` (or that belongs to another contract).
-                    _diagnostics.AddError(
+                    Error(
                         $"Instance method '{ident.Name}' requires an instance — call it on a 'new' object or declare it 'static fn'",
                         call.Line, call.Column);
                 }
@@ -4079,12 +4517,12 @@ namespace Contract.Compiler.Semantics
                 var fnType = GetCallResultFunctionType(innerCall);
                 if (fnType == null)
                 {
-                    _diagnostics.AddError($"Expression is not callable: it does not return a function", call.Line, call.Column);
+                    Error($"Expression is not callable: it does not return a function", call.Line, call.Column);
                     return;
                 }
                 if (call.Arguments.Count != fnType.Parameters.Count)
                 {
-                    _diagnostics.AddError($"Function expects {fnType.Parameters.Count} argument(s), got {call.Arguments.Count}", call.Line, call.Column);
+                    Error($"Function expects {fnType.Parameters.Count} argument(s), got {call.Arguments.Count}", call.Line, call.Column);
                     return;
                 }
                 call.Symbol = innerCall.Symbol;
@@ -4245,7 +4683,7 @@ namespace Contract.Compiler.Semantics
                     && !n.Name.Equals("bool", StringComparison.OrdinalIgnoreCase)
                     && !n.IsEmpty)
                 {
-                    _diagnostics.AddWarning(
+                    Warn(
                         $"Requires condition should be a boolean expression, got '{condType}'",
                         req.Line, req.Column);
                 }
@@ -4262,7 +4700,7 @@ namespace Contract.Compiler.Semantics
             {
                 if (ensures.Count > 0)
                 {
-                    _diagnostics.AddError(
+                    Error(
                         "ensures clauses cannot be used on void functions",
                         ensures[0].Line, ensures[0].Column);
                 }
@@ -4282,7 +4720,7 @@ namespace Contract.Compiler.Semantics
                     && !n.Name.Equals("bool", StringComparison.OrdinalIgnoreCase)
                     && !n.IsEmpty)
                 {
-                    _diagnostics.AddWarning(
+                    Warn(
                         $"Ensures condition should be a boolean expression, got '{condType}'",
                         ens.Line, ens.Column);
                 }
@@ -4314,7 +4752,7 @@ namespace Contract.Compiler.Semantics
                         && !n.Name.Equals("bool", StringComparison.OrdinalIgnoreCase)
                         && !n.IsEmpty)
                     {
-                        _diagnostics.AddWarning(
+                        Warn(
                             $"Invariant condition should be a boolean expression, got '{condType}'",
                             cond.Line, cond.Column);
                     }

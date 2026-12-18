@@ -17,7 +17,10 @@ namespace Contract.Compiler.Parsing
                 int column = Previous.Column;
 
                 Consume(TokenType.Identifier, "Expected attribute name after '<'");
-                var usage = new AttributeUsage(Previous.Text, line, column);
+                var usage = new AttributeUsage(Previous.Text, line, column)
+                {
+                    SourceFile = _sourceFile,
+                };
 
                 if (Match(TokenType.LParen))
                 {
@@ -31,18 +34,10 @@ namespace Contract.Compiler.Parsing
                                 string key = Current.Text;
                                 Advance(); // consume key
                                 Advance(); // consume ':'
-                                if (Match(TokenType.StringLiteral))
-                                    usage.NamedArguments[key] = Previous.Text;
-                                else if (Match(TokenType.IntLiteral) || Match(TokenType.FloatLiteral) ||
-                                         Match(TokenType.True) || Match(TokenType.False) ||
-                                         Match(TokenType.Identifier))
-                                    usage.NamedArguments[key] = Previous.Text;
-                                else if (Match(TokenType.Minus))
+                                if (ReadAttributeArgument(out string namedRaw, out AttributeArgument namedArg))
                                 {
-                                    if (Match(TokenType.IntLiteral) || Match(TokenType.FloatLiteral))
-                                        usage.NamedArguments[key] = "-" + Previous.Text;
-                                    else
-                                        AddError("Expected number after '-' in attribute argument", Current.Line, Current.Column);
+                                    usage.NamedArguments[key] = namedRaw;
+                                    usage.TypedNamedArguments[key] = namedArg;
                                 }
                                 else
                                 {
@@ -50,23 +45,10 @@ namespace Contract.Compiler.Parsing
                                     break;
                                 }
                             }
-                            // Positional argument
-                            else if (Match(TokenType.StringLiteral))
+                            else if (ReadAttributeArgument(out string positionalRaw, out AttributeArgument positionalArg))
                             {
-                                usage.Arguments.Add(Previous.Text);
-                            }
-                            else if (Match(TokenType.IntLiteral) || Match(TokenType.FloatLiteral) ||
-                                     Match(TokenType.True) || Match(TokenType.False) ||
-                                     Match(TokenType.Identifier))
-                            {
-                                usage.Arguments.Add(Previous.Text);
-                            }
-                            else if (Match(TokenType.Minus))
-                            {
-                                if (Match(TokenType.IntLiteral) || Match(TokenType.FloatLiteral))
-                                    usage.Arguments.Add("-" + Previous.Text);
-                                else
-                                    AddError("Expected number after '-' in attribute argument", Current.Line, Current.Column);
+                                usage.Arguments.Add(positionalRaw);
+                                usage.TypedArguments.Add(positionalArg);
                             }
                             else
                             {
@@ -82,6 +64,102 @@ namespace Contract.Compiler.Parsing
                 attributes.Add(usage);
             }
             return attributes;
+        }
+
+        /// <summary>Reads one attribute argument value (string/int/long/float/bool/null/identifier,
+        /// with optional unary minus for numbers) and records both raw source text and a typed value.</summary>
+        private bool ReadAttributeArgument(out string raw, out AttributeArgument arg)
+        {
+            raw = "";
+            arg = new AttributeArgument("", null, "null", Current.Line, Current.Column);
+
+            if (Match(TokenType.StringLiteral))
+            {
+                raw = Previous.Text;
+                arg = new AttributeArgument(raw, UnescapeAttributeString(raw), "string", Previous.Line, Previous.Column);
+                return true;
+            }
+            if (Match(TokenType.IntLiteral))
+            {
+                raw = Previous.Text;
+                object value = int.TryParse(raw, out int i) ? i : long.TryParse(raw, out long l) ? l : raw;
+                arg = new AttributeArgument(raw, value, value is long ? "long" : "int", Previous.Line, Previous.Column);
+                return true;
+            }
+            if (Match(TokenType.FloatLiteral))
+            {
+                raw = Previous.Text;
+                double.TryParse(raw, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double d);
+                arg = new AttributeArgument(raw, d, "float", Previous.Line, Previous.Column);
+                return true;
+            }
+            if (Match(TokenType.True) || Match(TokenType.False))
+            {
+                raw = Previous.Text;
+                arg = new AttributeArgument(raw, raw == "true", "bool", Previous.Line, Previous.Column);
+                return true;
+            }
+            if (Match(TokenType.Null))
+            {
+                raw = Previous.Text;
+                arg = new AttributeArgument(raw, null, "null", Previous.Line, Previous.Column);
+                return true;
+            }
+            if (Match(TokenType.Identifier))
+            {
+                raw = Previous.Text;
+                arg = new AttributeArgument(raw, raw, "identifier", Previous.Line, Previous.Column);
+                return true;
+            }
+            if (Match(TokenType.Minus))
+            {
+                int line = Previous.Line;
+                int column = Previous.Column;
+                if (Match(TokenType.IntLiteral))
+                {
+                    raw = "-" + Previous.Text;
+                    object value = int.TryParse(raw, out int i) ? i : long.TryParse(raw, out long l) ? l : raw;
+                    arg = new AttributeArgument(raw, value, value is long ? "long" : "int", line, column);
+                    return true;
+                }
+                if (Match(TokenType.FloatLiteral))
+                {
+                    raw = "-" + Previous.Text;
+                    double.TryParse(raw, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double d);
+                    arg = new AttributeArgument(raw, d, "float", line, column);
+                    return true;
+                }
+                AddError("Expected number after '-' in attribute argument", Current.Line, Current.Column);
+                return false;
+            }
+            return false;
+        }
+
+        private static string UnescapeAttributeString(string raw)
+        {
+            if (raw.Length >= 2 && raw[0] == '"' && raw[^1] == '"')
+                raw = raw[1..^1];
+            if (!raw.Contains('\\')) return raw;
+            var sb = new System.Text.StringBuilder(raw.Length);
+            for (int i = 0; i < raw.Length; i++)
+            {
+                char c = raw[i];
+                if (c == '\\' && i + 1 < raw.Length)
+                {
+                    char n = raw[++i];
+                    sb.Append(n switch
+                    {
+                        'n' => '\n',
+                        'r' => '\r',
+                        't' => '\t',
+                        '\\' => '\\',
+                        '"' => '"',
+                        _ => n,
+                    });
+                }
+                else sb.Append(c);
+            }
+            return sb.ToString();
         }
 
         private void ParseSumType(Program program)
@@ -110,7 +188,7 @@ namespace Contract.Compiler.Parsing
             Consume(TokenType.LBrace, "Expected '{' after sum type name");
 
             var variants = new List<(string Name, List<Parameter> Params)>();
-            while (!Check(TokenType.RBrace) && !IsAtEnd())
+            while (!Check(TokenType.RBrace) && !AtMemberBoundary())
             {
                 int startPos = _current;
                 Consume(TokenType.Identifier, "Expected variant name in sum type");
@@ -146,7 +224,7 @@ namespace Contract.Compiler.Parsing
                 }
             }
 
-            Consume(TokenType.RBrace, "Expected '}' after sum type body");
+            ExpectClosing(TokenType.RBrace, "Expected '}' after sum type body");
 
             if (variants.Count == 0)
             {
@@ -254,7 +332,7 @@ namespace Contract.Compiler.Parsing
                 AddError("Enum must declare at least one member", line, column);
             }
 
-            while (!Check(TokenType.RBrace) && !IsAtEnd())
+            while (!Check(TokenType.RBrace) && !AtMemberBoundary())
             {
                 int startPos = _current;
                 Consume(TokenType.Identifier, "Expected enum member name");
@@ -267,7 +345,7 @@ namespace Contract.Compiler.Parsing
                 }
             }
 
-            Consume(TokenType.RBrace, "Expected '}' after enum body");
+            ExpectClosing(TokenType.RBrace, "Expected '}' after enum body");
 
             return enumDecl;
         }
@@ -287,17 +365,23 @@ namespace Contract.Compiler.Parsing
                 SourceFile = _sourceFile,
             };
 
-            while (!Check(TokenType.RBrace) && !IsAtEnd())
+            while (!Check(TokenType.RBrace) && !AtMemberBoundary())
             {
                 int startPos = _current;
+                var fieldAttributes = ParseAttributes();
                 Consume(TokenType.Identifier, "Expected field name");
                 string fieldName = Previous.Text;
 
                 Consume(TokenType.Colon, "Expected ':' after field name");
                 string fieldType = ParseType();
-                Consume(TokenType.Semicolon, "Expected ';' after field definition");
+                ExpectSemicolon("Expected ';' after field definition");
 
-                structDecl.Fields.Add(new StructField(fieldName, TypeDescriptor.Parse(fieldType), Previous.Line, Previous.Column));
+                var field = new StructField(fieldName, TypeDescriptor.Parse(fieldType), Previous.Line, Previous.Column)
+                {
+                    SourceFile = _sourceFile,
+                };
+                field.Attributes.AddRange(fieldAttributes);
+                structDecl.Fields.Add(field);
 
                 if (Match(TokenType.Comma))
                 {
@@ -307,11 +391,11 @@ namespace Contract.Compiler.Parsing
                 if (_current == startPos)
                 {
                     AddError("Parser failed to advance in ParseStruct", Current.Line, Current.Column);
-                    break;
+                    RecoverStatement();
                 }
             }
 
-            Consume(TokenType.RBrace, "Expected '}' after struct body");
+            ExpectClosing(TokenType.RBrace, "Expected '}' after struct body");
 
             return structDecl;
         }
@@ -356,7 +440,7 @@ namespace Contract.Compiler.Parsing
 
             contract.BaseTypeName = contractBaseType;
 
-            while (!Check(TokenType.RBrace) && !IsAtEnd())
+            while (!Check(TokenType.RBrace) && !AtContractBoundary())
             {
                 int startPos = _current;
 
@@ -448,8 +532,9 @@ namespace Contract.Compiler.Parsing
 
                     Consume(TokenType.Assign, "Expected '=' after variable name in contract scope");
 
+                    int initErrors = _diagnostics.ErrorCount;
                     Expression initExpr = ParseExpression();
-                    Consume(TokenType.Semicolon, "Expected ';' after contract-scope variable declaration");
+                    ExpectSemicolon("Expected ';' after contract-scope variable declaration", initErrors);
 
                     if (initExpr is LambdaExpression lambda && keyword != "const")
                     {
@@ -492,11 +577,6 @@ namespace Contract.Compiler.Parsing
                     }
                     else
                     {
-                        if (memberAttributes.Count > 0)
-                        {
-                            AddError("Attributes on fields are not supported yet", memberAttributes[0].Line, memberAttributes[0].Column);
-                        }
-
                         bool folded = TryFoldConstant(initExpr, contract, out object? constValue);
                         if (!folded)
                         {
@@ -508,30 +588,32 @@ namespace Contract.Compiler.Parsing
                         }
 
                         string typeName = explicitReturnType ?? ConstValueTypeName(constValue) ?? "";
-                        contract.Fields.Add(new StructField(varName, TypeDescriptor.Parse(typeName), memberLine, memberCol)
+                        var constField = new StructField(varName, TypeDescriptor.Parse(typeName), memberLine, memberCol)
                         {
                             IsStatic = true,
                             Access = access,
                             IsConst = true,
                             ConstantValue = constValue,
-                        });
+                            SourceFile = _sourceFile,
+                        };
+                        constField.Attributes.AddRange(memberAttributes);
+                        contract.Fields.Add(constField);
                     }
                 }
                 else if (Match(TokenType.Identifier))
                 {
-                    if (memberAttributes.Count > 0)
-                    {
-                        AddError("Attributes on fields are not supported yet", memberAttributes[0].Line, memberAttributes[0].Column);
-                    }
                     string fieldName = Previous.Text;
                     Consume(TokenType.Colon, "Expected ':' after field name");
                     string fieldType = ParseType();
-                    Consume(TokenType.Semicolon, "Expected ';' after field declaration");
-                    contract.Fields.Add(new StructField(fieldName, TypeDescriptor.Parse(fieldType), Previous.Line, Previous.Column)
+                    ExpectSemicolon("Expected ';' after field declaration");
+                    var declaredField = new StructField(fieldName, TypeDescriptor.Parse(fieldType), Previous.Line, Previous.Column)
                     {
                         IsStatic = isStatic,
                         Access = access,
-                    });
+                        SourceFile = _sourceFile,
+                    };
+                    declaredField.Attributes.AddRange(memberAttributes);
+                    contract.Fields.Add(declaredField);
                 }
                 else
                 {
@@ -543,7 +625,7 @@ namespace Contract.Compiler.Parsing
                     {
                         AddError($"Unexpected token in contract: {Current.Type}", Current.Line, Current.Column);
                     }
-                    Advance();
+                    RecoverStatement();
                 }
 
                 if (_current == startPos && !IsAtEnd())
@@ -552,7 +634,7 @@ namespace Contract.Compiler.Parsing
                 }
             }
 
-            Consume(TokenType.RBrace, "Expected '}' after contract body");
+            ExpectClosing(TokenType.RBrace, "Expected '}' after contract body");
 
             foreach (var member in contract.Members)
             {
@@ -578,6 +660,9 @@ namespace Contract.Compiler.Parsing
             {
                 do
                 {
+                    var paramAttributes = ParseAttributes();
+                    int paramLine = Current.Line;
+                    int paramCol = Current.Column;
                     Consume(TokenType.Identifier, "Expected parameter name");
                     string paramName = Previous.Text;
 
@@ -587,7 +672,12 @@ namespace Contract.Compiler.Parsing
                         paramType = ParseType();
                     }
 
-                    ctor.Parameters.Add(new Parameter(paramName, TypeDescriptor.Parse(paramType), Previous.Line, Previous.Column));
+                    var parameter = new Parameter(paramName, TypeDescriptor.Parse(paramType), paramLine, paramCol)
+                    {
+                        SourceFile = _sourceFile,
+                    };
+                    parameter.Attributes.AddRange(paramAttributes);
+                    ctor.Parameters.Add(parameter);
                 } while (Match(TokenType.Comma));
             }
 
@@ -646,6 +736,9 @@ namespace Contract.Compiler.Parsing
             {
                 do
                 {
+                    var paramAttributes = ParseAttributes();
+                    int paramLine = Current.Line;
+                    int paramCol = Current.Column;
                     Consume(TokenType.Identifier, "Expected parameter name");
                     string paramName = Previous.Text;
 
@@ -655,7 +748,12 @@ namespace Contract.Compiler.Parsing
                         paramType = ParseType();
                     }
 
-                    function.Parameters.Add(new Parameter(paramName, TypeDescriptor.Parse(paramType), Previous.Line, Previous.Column));
+                    var parameter = new Parameter(paramName, TypeDescriptor.Parse(paramType), paramLine, paramCol)
+                    {
+                        SourceFile = _sourceFile,
+                    };
+                    parameter.Attributes.AddRange(paramAttributes);
+                    function.Parameters.Add(parameter);
                 } while (Match(TokenType.Comma));
             }
 
@@ -663,8 +761,9 @@ namespace Contract.Compiler.Parsing
 
             if (Match(TokenType.Assign))
             {
+                int bodyErrors = _diagnostics.ErrorCount;
                 var exprBody = ParseExpression();
-                Consume(TokenType.Semicolon, "Expected ';' after expression-bodied function");
+                ExpectSemicolon("Expected ';' after expression-bodied function", bodyErrors);
                 var block = new BlockStatement(line, column);
                 block.Statements.Add(new ReturnStatement(exprBody, exprBody.Line, exprBody.Column));
                 function.Body = block;
@@ -677,8 +776,9 @@ namespace Contract.Compiler.Parsing
 
                 if (Match(TokenType.Assign))
                 {
+                    int bodyErrors = _diagnostics.ErrorCount;
                     var exprBody = ParseExpression();
-                    Consume(TokenType.Semicolon, "Expected ';' after expression-bodied function");
+                    ExpectSemicolon("Expected ';' after expression-bodied function", bodyErrors);
                     var block = new BlockStatement(line, column);
                     block.Statements.Add(new ReturnStatement(exprBody, exprBody.Line, exprBody.Column));
                     function.Body = block;
@@ -741,6 +841,9 @@ namespace Contract.Compiler.Parsing
             {
                 do
                 {
+                    var paramAttributes = ParseAttributes();
+                    int paramLine = Current.Line;
+                    int paramCol = Current.Column;
                     Consume(TokenType.Identifier, "Expected index parameter name");
                     string paramName = Previous.Text;
 
@@ -750,7 +853,12 @@ namespace Contract.Compiler.Parsing
                         paramType = ParseType();
                     }
 
-                    indexer.Parameters.Add(new Parameter(paramName, TypeDescriptor.Parse(paramType), Previous.Line, Previous.Column));
+                    var parameter = new Parameter(paramName, TypeDescriptor.Parse(paramType), paramLine, paramCol)
+                    {
+                        SourceFile = _sourceFile,
+                    };
+                    parameter.Attributes.AddRange(paramAttributes);
+                    indexer.Parameters.Add(parameter);
                 } while (Match(TokenType.Comma));
             }
 
@@ -768,7 +876,7 @@ namespace Contract.Compiler.Parsing
             Consume(TokenType.LBrace, "Expected '{' to start indexer accessors");
 
             bool sawAccessor = false;
-            while (!Check(TokenType.RBrace) && !IsAtEnd())
+            while (!Check(TokenType.RBrace) && !AtMemberBoundary())
             {
                 if (Current.Type == TokenType.Identifier && Current.Text == "get")
                 {
@@ -790,7 +898,7 @@ namespace Contract.Compiler.Parsing
                     Advance();
                 }
             }
-            Consume(TokenType.RBrace, "Expected '}' after indexer accessors");
+            ExpectClosing(TokenType.RBrace, "Expected '}' after indexer accessors");
 
             if (!sawAccessor)
             {
@@ -823,7 +931,9 @@ namespace Contract.Compiler.Parsing
                 };
                 foreach (var p in indexer.Parameters)
                 {
-                    getter.Parameters.Add(new Parameter(p.Name, p.Type, p.Line, p.Column));
+                    var gp = new Parameter(p.Name, p.Type, p.Line, p.Column) { SourceFile = p.SourceFile };
+                    gp.Attributes.AddRange(p.Attributes);
+                    getter.Parameters.Add(gp);
                 }
                 contract.Members.Add(getter);
             }
@@ -842,7 +952,9 @@ namespace Contract.Compiler.Parsing
                 };
                 foreach (var p in indexer.Parameters)
                 {
-                    setter.Parameters.Add(new Parameter(p.Name, p.Type, p.Line, p.Column));
+                    var sp = new Parameter(p.Name, p.Type, p.Line, p.Column) { SourceFile = p.SourceFile };
+                    sp.Attributes.AddRange(p.Attributes);
+                    setter.Parameters.Add(sp);
                 }
                 setter.Parameters.Add(new Parameter("value", indexer.ReturnType ?? TypeDescriptor.Parse("object"), indexer.Line, indexer.Column));
                 contract.Members.Add(setter);

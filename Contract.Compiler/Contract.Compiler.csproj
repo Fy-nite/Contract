@@ -8,8 +8,10 @@
     <NoWarn>$(NoWarn);1591</NoWarn>
   </PropertyGroup>
   <ItemGroup>
+  <PackageReference Include="System.Reflection.MetadataLoadContext" Version="8.0.0" />
   <ProjectReference Include="..\libs\ObjektRT.Core\ObjektRT.Core.csproj" />
   <ProjectReference Include="..\Contract.Compiler.Abstractions\Contract.Compiler.Abstractions.csproj" />
   <ProjectReference Include="../libs/ObjektRT.Stdlib/ObjektRT.Stdlib.csproj"/>
+  <ProjectReference Include="..\libs\Objekt-RT\src\ObjectRT.Runtime\ObjectRT.Runtime.csproj" />
   </ItemGroup>
 </Project>

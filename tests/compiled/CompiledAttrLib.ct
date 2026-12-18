@@ -1,0 +1,16 @@
+import __builtin.std;
+import __builtin.compile;
+
+<AttributeUsage(Targets: "contract", AllowMultiple: true)>
+Contract CompiledTag : Attribute {
+    constructor(label: string, value: int) {
+    }
+
+    <CompileTime>
+    static fn OnApply() -> void {
+        if (Compile.TargetKind() == "contract") {
+            Compile.EmitMember("fn compiled_label() -> string { return \"" + Compile.ArgString(0) + "\"; }");
+            Compile.EmitMember("fn compiled_value() -> int { return " + Compile.ArgString(1) + "; }");
+        }
+    }
+}

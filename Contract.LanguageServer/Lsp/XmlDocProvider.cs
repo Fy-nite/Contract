@@ -85,13 +85,31 @@ public class XmlDocProvider
         return candidates;
     }
 
+    /// <summary>Looks up the docs for a stdlib method by its metadata snapshot.</summary>
+    public MemberDoc? GetMethodDoc(ExternalMethod m)
+        => _docs.TryGetValue(MethodDocId(m), out var doc) ? doc : null;
+
     /// <summary>Looks up the docs for a stdlib method by its reflection metadata.</summary>
     public MemberDoc? GetMethodDoc(MethodInfo m)
         => _docs.TryGetValue(MethodDocId(m), out var doc) ? doc : null;
 
     /// <summary>Looks up the class-level docs for a stdlib module type (e.g. IO).</summary>
+    public MemberDoc? GetTypeDoc(string fullName)
+        => _docs.TryGetValue("T:" + fullName, out var doc) ? doc : null;
+
+    /// <summary>Looks up the class-level docs for a stdlib module type (e.g. IO).</summary>
     public MemberDoc? GetTypeDoc(Type t)
         => _docs.TryGetValue("T:" + (t.FullName ?? t.Name), out var doc) ? doc : null;
+
+    /// <summary>Builds the .NET documentation ID for a metadata method snapshot.</summary>
+    public static string MethodDocId(ExternalMethod m)
+    {
+        var sb = new StringBuilder();
+        sb.Append("M:").Append(m.DeclaringTypeFullName).Append('.').Append(m.MethodName);
+        if (m.Parameters.Count > 0)
+            sb.Append('(').Append(string.Join(",", m.Parameters.Select(p => p.Type.DocId))).Append(')');
+        return sb.ToString();
+    }
 
     /// <summary>Builds the .NET documentation ID for a method: M:Ns.Type.Name(Params).</summary>
     public static string MethodDocId(MethodInfo m)

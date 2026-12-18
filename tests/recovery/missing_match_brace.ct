@@ -1,0 +1,18 @@
+import __builtin.std;
+Contract T {
+    static fn Main() {
+        var x = 1;
+        match (x) {
+            1 => "one",
+            2 => "two"
+        // missing match closing brace
+        var y = 2;
+        IO.Println(y);
+    }
+
+    static fn Other() {
+        IO.Println("c");
+    }
+}
+
+// EXPECT-ERROR: 7:23

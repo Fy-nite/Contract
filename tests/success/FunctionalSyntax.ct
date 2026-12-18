@@ -29,15 +29,16 @@ Contract Program {
     let padded = "hi" |> String.Concat(_, "!");
     IO.Println(padded);                     // hi!
 
-    // Range literal (integer bounds, inclusive).
+    // Range value (end-exclusive — the same Range type for-in iterates).
     let nums = 1..5;
-    IO.Println(nums.Length);                // 5
+    IO.Println(nums.Count());               // 4
     IO.Println(nums[0]);                    // 1
-    IO.Println(nums[4]);                    // 5
+    IO.Println(nums[3]);                    // 4
 
     // Descending range.
     let rev = 3..1;
     IO.Println(rev[0]);                     // 3
+    IO.Println(rev.Count());                // 2
 
     // Composition.
     let dblThenInc = double >> addOne;

@@ -6,10 +6,12 @@ Status: **proposed** (2026-08-22). Worked examples for every proposal:
 Candidate features for Contract after 1.0, collected from language review.
 
 Shipped since this document was written: §1 match expressions, §2 sum types
-with compile-time exhaustive checking, §3 if-as-expression, §5 for-in
-iteration (parenthesized headers: `for (x in xs)`, `for (k, v in d)`),
-§6 interfaces via contract multiple inheritance (no new keyword), and
-§7 List.Map/Filter/Reduce. Builtin modules are no longer implicitly global —
+with compile-time exhaustive checking, §3 if-as-expression, §4 null-safe
+operators (`?.`, `??`), §5 for-in iteration (parenthesized headers:
+`for (x in xs)`, `for (k, v in d)`), §6 interfaces via contract multiple
+inheritance (no new keyword), §7 List.Map/Filter/Reduce, §14 `is` type tests
+with pattern variables, and §15 comptime constants (`const` / contract-scope
+`let`). Builtin modules are no longer implicitly global —
 they live under a reserved `__builtin.` root reachable by import or full
 qualification, and user contracts shadow same-named builtins. See
 tests/success for working programs.
@@ -134,7 +136,7 @@ compose with guards.
 Same treatment as match: `let max = if (a > b) { a } else { b };`. Cheap once
 match lands — both share the "branch yields a value" lowering.
 
-## 4. Null-safe operators
+## 4. Null-safe operators — SHIPPED
 
 `?.` safe navigation and `??` coalesce. `null` already exists in the language;
 these are the ergonomic complement and cheaper than retrofitting option types.
@@ -146,6 +148,12 @@ juggling over collections; range lowering is desugared to the existing C-style
 loop, collection iteration goes through an index protocol on List/Dict/arrays.
 Shipped with `..=` (inclusive) and `by step`, plus the `(k, v)` pair form over
 Dict.
+
+Extended: iteration is now pattern-based like .NET `foreach` — any contract
+with `GetEnumerator()`/`MoveNext()`/`Current()` is iterable (the colon
+`for (x : xs)` spelling is the same loop). Ranges are `Range` values
+(prelude contract), not a desugared C-style loop, and `Dict<K, V>` enumerates
+`KeyValuePair<K, V>` elements. See `docs/CONTRACT_LANGUAGE.md` §Iteration.
 
 ## 6. Interfaces — SHIPPED (as contract multiple inheritance)
 
@@ -191,28 +199,34 @@ Parameter defaults recorded in metadata; named args reorder at the call site.
 
 Already shipped: VB-style `<Name(args)>` applications before declarations;
 attribute types declared as contracts inheriting the built-in `Attribute`
-base (`Contract Author : Attribute { ... }`); arity validation; round-trip
-through ORBT; reflection surfacing via `GetAttributes()`; built-ins include
-`DllImport`, `ClrImport`, `NativeBinding`. Remaining extensions:
+base (`Contract Author : Attribute { ... }`); arity and typed-argument
+validation; round-trip through ORBT; reflection surfacing via `GetAttributes()`
+and `Reflect.FieldAttributes`/`ParameterAttributes`; named arguments;
+field/parameter/indexer targets; `<AttributeUsage(Targets: ..., AllowMultiple: ...)>`;
+built-ins include `DllImport`, `ClrImport`, `NativeBinding`. Compile-time
+hooks shipped in a first slice: `<CompileTime>` Contract methods run in the
+compiler's embedded VM with the `__builtin.compile` API (diagnostics and
+source emission via `EmitMember`/`EmitStatement`/`EmitDeclaration`), and
+`--generate-sources` writes the expanded source. Remaining extensions:
 
-- field-level applications (currently unsupported),
-- named attribute arguments,
+- Contract-written derive generators (`<Derive(ToString, Equatable, Duplicate)>`) now live in ContractStdlib (`src/Derive/Derive.ct`), using target-field introspection in `__builtin.compile`; tests cover source and compiled-module forms (`CompiledAttributes.ct`). Remaining extensions:
+
 - attribute-driven tooling — e.g. `<Test>` / `<Property>` marking functions
   the CLI collects into `ccl test`,
-- codegen hooks: attributes the compiler expands into boilerplate rather than
-  merely annotating (pairs with §15).
+- richer AST/symbol query APIs and AST transforms beyond source emission,
+- moving more hardcoded compiler built-ins into Contract-written attributes.
 
 ## 13. Channels
 
 Typed queues pairing with `Thread.Spawn`, giving cross-thread communication
 without locking the shared heap (heap stays unlocked by design in 1.x).
 
-## 14. `is` type tests
+## 14. `is` type tests — SHIPPED
 
 `obj is Counter` — `object` handles are opaque today; there is no way to ask
 what a handle actually is. Lowers to a tag/class-name check on the heap object.
 
-## 15. Comptime constants
+## 15. Comptime constants — SHIPPED (constants only; comptime functions/blocks not yet)
 
 Compile-time evaluation of `const` declarations; supports self-hosting goals
 without a macro system.

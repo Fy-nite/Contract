@@ -1,0 +1,10 @@
+import __builtin.std;
+Contract T {
+    static fn Main() {
+        var a = [1, 2, 3;
+        var b = 2;
+        IO.Println(b);
+    }
+}
+
+// EXPECT-ERROR: 4:25

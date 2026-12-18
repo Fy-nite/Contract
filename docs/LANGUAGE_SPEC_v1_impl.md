@@ -1,5 +1,9 @@
 # Contract Language — Implementation Specification (v1-impl)
 
+> **Historical snapshot (May 2026).** Describes an earlier compiler state and
+> is not maintained. See [CONTRACT_LANGUAGE.md](CONTRACT_LANGUAGE.md) for the
+> current language reference.
+
 This document describes the features currently supported by the Contract compiler as of May 2026. It serves as a guide for writing valid Contract programs and understanding the compiler's behavior.
 
 ## Core Language Features

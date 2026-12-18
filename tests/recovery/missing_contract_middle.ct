@@ -1,0 +1,13 @@
+Contract A {
+    static fn X() {
+        var x = 1;
+    }
+// missing closing brace for A
+
+Contract B {
+    static fn Y() {
+        var y = 2;
+    }
+}
+
+// EXPECT-ERROR: 4:6

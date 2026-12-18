@@ -1,0 +1,11 @@
+Contract T {
+    static fn Main() {
+        var f = 1;
+        for (var i = 0; i < 10; i += 1 {
+            var x = i;
+        }
+        var y = 2;
+    }
+}
+
+// EXPECT-ERROR: 4:40

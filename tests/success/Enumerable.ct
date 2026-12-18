@@ -1,0 +1,146 @@
+import __builtin.std;
+
+// Enumerator-pattern iteration (the .NET foreach protocol): any contract
+// with GetEnumerator() returning a contract with MoveNext() -> bool and
+// Current() can be iterated with for-in / foreach — no interface
+// declaration required. Covers non-generic and generic enumerables, the
+// (k, v) pair form over KeyValuePair elements, break/continue, nesting,
+// and Range used as an ordinary parameter type.
+
+Contract CountEnum {
+    private current: int;
+    private remaining: int;
+    constructor(start: int, count: int) {
+        this.current = start;
+        this.remaining = count;
+    }
+    fn MoveNext() -> bool {
+        if (this.remaining <= 0) { return false; }
+        this.remaining = this.remaining - 1;
+        return true;
+    }
+    fn Current() -> int {
+        var v: int = this.current;
+        this.current = this.current + 1;
+        return v;
+    }
+}
+
+Contract Count {
+    private start: int;
+    private count: int;
+    constructor(start: int, count: int) {
+        this.start = start;
+        this.count = count;
+    }
+    fn GetEnumerator() -> CountEnum {
+        return new CountEnum(this.start, this.count);
+    }
+}
+
+Contract BagEnum<T> {
+    private items: T[];
+    private idx: int;
+    constructor(items: T[]) {
+        this.items = items;
+        this.idx = 0;
+    }
+    fn MoveNext() -> bool {
+        if (this.idx >= this.items.Count) { return false; }
+        return true;
+    }
+    fn Current() -> T {
+        var v: T = this.items[this.idx];
+        this.idx = this.idx + 1;
+        return v;
+    }
+}
+
+Contract Bag<T> {
+    private items: T[];
+    constructor(items: T[]) { this.items = items; }
+    fn GetEnumerator() -> BagEnum<T> {
+        return new BagEnum<T>(this.items);
+    }
+}
+
+// A map-like contract whose enumerator yields KeyValuePair elements, so
+// the (k, v) pair form unpacks them.
+Contract ScoresEnum {
+    private keys: string[];
+    private idx: int;
+    constructor(keys: string[]) {
+        this.keys = keys;
+        this.idx = 0;
+    }
+    fn MoveNext() -> bool {
+        if (this.idx >= this.keys.Count) { return false; }
+        return true;
+    }
+    fn Current() -> KeyValuePair<string, int> {
+        var k: string = this.keys[this.idx];
+        this.idx = this.idx + 1;
+        if (k == "ada") { return new KeyValuePair<string, int>(k, 99); }
+        return new KeyValuePair<string, int>(k, 100);
+    }
+}
+
+Contract Scores {
+    fn GetEnumerator() -> ScoresEnum {
+        return new ScoresEnum(["ada", "grace"]);
+    }
+}
+
+Contract Program {
+    static fn SumRange(r: Range) -> int {
+        var total: int = 0;
+        for (i in r) { total += i; }
+        return total;
+    }
+
+    static fn Main() {
+        // Non-generic pattern enumerable, both loop spellings.
+        var c: Count = new Count(10, 3);
+        for (n in c) { IO.Print(n); IO.Print(","); }        // 10,11,12,
+        IO.Println("");
+        for (n : c) { IO.Print(n); IO.Print(";"); }         // 10;11;12;
+        IO.Println("");
+
+        // Generic pattern enumerable (type substitution through
+        // Bag<T>.GetEnumerator -> BagEnum<T>.Current).
+        var bag: Bag<string> = new Bag<string>(["x", "y"]);
+        for (s in bag) { IO.Println(s); }                   // x, y
+
+        // Pair form over KeyValuePair elements from a custom enumerator.
+        var scores: Scores = new Scores();
+        for (k, v in scores) { IO.Println(k + "=" + Convert.ToString(v)); }  // ada=99, grace=100
+
+        // break / continue through the pattern loop.
+        var total: int = 0;
+        for (n in new Count(1, 10)) {
+            if (n == 3) { continue; }
+            if (n > 5) { break; }
+            total += n;
+        }
+        IO.Println(total);                                  // 1+2+4+5 = 12
+
+        // Nested pattern loops.
+        for (a in new Bag<int>([1, 2])) {
+            for (b in new Bag<int>([10, 20])) {
+                IO.Print(a + b);
+                IO.Print(" ");
+            }
+        }
+        IO.Println("");                                     // 11 21 12 22
+
+        // Range is an ordinary type: parameter, return, stored value.
+        IO.Println(SumRange(1..5));                         // 1+2+3+4 = 10
+        IO.Println(SumRange(5..1));                         // 5+4+3+2 = 14
+
+        // Re-iterating the same values restarts (fresh enumerator per loop).
+        var again: Count = new Count(7, 2);
+        for (n in again) { IO.Print(n); }
+        for (n in again) { IO.Print(n); }
+        IO.Println("");                                     // 7878
+    }
+}

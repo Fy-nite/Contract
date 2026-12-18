@@ -1,0 +1,9 @@
+Contract T {
+    static fn Main() {
+        var a = "oops
+        var b = 2;
+        var c = 3;
+    }
+}
+
+// EXPECT-ERROR: 3:17

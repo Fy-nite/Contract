@@ -73,17 +73,18 @@ namespace Contract.Compiler.Parsing
         public Token Consume(TokenType type, string message)
         {
             if (Check(type)) return Advance();
-            AddError(message, Current.Line, Current.Column);
+            if (!_diagnostics.HasErrorAt(Current.Line, Current.Column, _sourceFile))
+                AddError(message, Current.Line, Current.Column);
             return new Token(TokenType.Identifier, "", Current.Line, Current.Column);
         }
 
         // ── Diagnostics ─────────────────────────────────────────────
 
-        public void AddError(string message, int line, int column)
-            => _diagnostics.AddError(message, line, column, _sourceFile);
+        public void AddError(string message, int line, int column, string? code = null)
+            => _diagnostics.AddError(message, line, column, _sourceFile, code ?? "CT2000");
 
-        public void AddWarning(string message, int line, int column)
-            => _diagnostics.AddWarning(message, line, column, _sourceFile);
+        public void AddWarning(string message, int line, int column, string? code = null)
+            => _diagnostics.AddWarning(message, line, column, _sourceFile, code ?? "CT4000");
 
         // ── Contextual keyword helpers ───────────────────────────────
 

@@ -1,0 +1,12 @@
+Contract T {
+    static fn Main(a: int, b: int {
+        var x = 1;
+        return;
+    }
+
+    static fn Other() {
+        var y = 2;
+    }
+}
+
+// EXPECT-ERROR: 2:35

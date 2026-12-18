@@ -1,0 +1,12 @@
+import __builtin.std;
+
+// The (key, value) pair form requires KeyValuePair-shaped elements;
+// a List<int> iterates plain ints, so the pair form is an error there.
+
+Contract Program {
+    static fn Main() {
+        let xs: List<int> = List.Create();
+        List.Add(xs, 1);
+        for (k, v in xs) { IO.Println(k); }
+    }
+}

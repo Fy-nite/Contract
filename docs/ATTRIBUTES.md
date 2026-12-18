@@ -153,15 +153,201 @@ fn compute() -> int { ... }
 **Validation rules:**
 - The attribute name must resolve to a known contract **or** a C# attribute type loaded via `--bind` (any arity, generic or not).
 - That contract (or an ancestor) must inherit from `Attribute`.
+- Arguments are typed (`string`, `int`, `long`, `double`, `float`, `bool`, `null`, or identifier) and checked against the matching constructor parameter types (`Attribute 'Sized' argument 1 expects 'int', got string`). Named arguments use `Key: value` and may match constructor parameter names.
 - The argument count (positional + named `@Key=Value`) must match one of the attribute type's constructors. C# attributes accept any of their host constructors. A parameterless attribute accepts any arity.
 - Generic C# attribute names may include type args in the source name; the base name is used for lookup.
+
+**Targets:** attributes may be applied to contracts, structs, enums, constructors, functions, fields (contract and struct fields), indexers, and parameters:
+
+```ct
+<Serializable>
+struct Point {
+    <Range(0, 100)>
+    x: int;
+}
+
+fn scale(<Positive> factor: int) -> int { return factor; }
+```
+
+**Target/usage metadata:** an attribute contract may declare `<AttributeUsage(...)>`:
+
+```ct
+<AttributeUsage(Targets: "contract,function,field,parameter", AllowMultiple: true)>
+Contract Marker : Attribute { ... }
+```
+
+`Targets` is a comma/space/pipe-separated list of `contract`, `struct`, `enum`,
+`constructor`, `function`, `field`, `parameter`, or `indexer`; `AllowMultiple`
+defaults to `true`. Applying an attribute to a disallowed target, or applying a
+non-repeatable attribute twice, is a compile error.
 
 **Custom attributes are reflected at runtime:**
 
 ```ct
 IO.Println(Reflect.Attributes("Circle")[0]);              // Author(bob)
 IO.Println(Reflect.MethodAttributes("Circle", "Area")[0]); // Deprecated(...)
+IO.Println(Reflect.FieldAttributes("Circle", "radius")[0]); // <field attributes>
+IO.Println(Reflect.ParameterAttributes("Circle", "Area", 1)[0]); // <param attributes>
 ```
+
+Field and parameter attributes are carried through IR as synthetic
+`@__FieldAttribute(field, attr, ...)` / `@__ParameterAttribute(index, name, attr, ...)`
+annotations (hidden from `Reflect.Attributes`/`MethodAttributes`) so they survive
+compiled modules and work with runtime reflection without a new wire record.
+
+### Compile-Time Attribute Hooks (`<CompileTime>`)
+
+An attribute contract can define compile-time hooks that execute Contract code
+inside the compiler's embedded ObjektRT VM. A hook is a zero-argument `static`
+`void` function marked `<CompileTime>`:
+
+```ct
+import __builtin.std;
+import __builtin.compile;
+
+<AttributeUsage(Targets: "contract,field,parameter", AllowMultiple: true)>
+Contract AutoGetter : Attribute {
+    constructor(name: string, value: int) { }
+
+    <CompileTime>
+    static fn OnApply() -> void {
+        var suffix = Compile.ArgString(0);
+        var value = Compile.ArgString(1);
+        if (Compile.TargetKind() == "contract") {
+            Compile.EmitMember("fn get_" + suffix + "() -> int { return " + value + "; }");
+        }
+    }
+}
+
+<AutoGetter("answer", 42)>
+Contract Example {
+    static fn Main() {
+        var e: Example = new Example();
+        IO.Println(e.get_answer()); // 42
+    }
+}
+```
+
+The hook reads the current application through the reserved `__builtin.compile`
+module (exposed as `Compile`):
+
+| API | Purpose |
+| --- | --- |
+| `Compile.TargetKind()` / `TargetName()` / `TargetFullName()` | target declaration identity |
+| `Compile.TargetFile()` / `TargetLine()` / `TargetColumn()` | original source location |
+| `Compile.TargetFieldCount()`, `TargetFieldName(i)`, `TargetFieldType(i)`, `TargetFieldIsStatic(i)` | field shape of a contract/struct target |
+| `Compile.TargetFieldHasAttribute(i, name)`, `TargetFieldAttribute(i, name)` | field attribute querying (e.g. `<Skip>`) |
+| `Compile.TargetTypeParameterCount()`, `TargetTypeParameterName(i)` | generic type parameters of the target contract |
+| `Compile.TargetMethodCount()`, `TargetMethodName(i)`, `TargetMethodIsStatic(i)`, `TargetMethodReturnType(i)`, `TargetMethodParameterCount(i)`, `TargetMethodParameterName(i, p)`, `TargetMethodParameterType(i, p)`, `TargetMethodHasAttribute(i, name)` | method shape and attributes (used by test/suite and registry generators) |
+| `Compile.TargetConstructorCount()`, `TargetConstructorParameterCount(i)`, `TargetConstructorParameterName(i, p)`, `TargetConstructorParameterType(i, p)` | constructor shape |
+| `Compile.AttributeName()` | applied attribute name |
+| `Compile.ArgCount()`, `ArgKind(i)`, `ArgRaw(i)` | positional argument introspection |
+| `Compile.ArgString(i)`, `ArgInt(i)`, `ArgFloat(i)`, `ArgBool(i)` | typed positional values |
+| `Compile.HasNamedArg(k)`, `NamedArgCount()`, `NamedArgName(i)`, `NamedArgString(k)`, `NamedArgInt(k)`, `NamedArgBool(k)` | named arguments |
+| `Compile.Error(msg)`, `Warning(msg)`, `Info(msg)` | diagnostics (`CT5001`/`CT5002`/`CT5003`) |
+| `Compile.EmitMember(source)` | inject members into the enclosing contract/struct |
+| `Compile.EmitStatement(source)` | inject statements into a function/constructor body |
+| `Compile.EmitDeclaration(source)` | append top-level declarations to the file |
+
+Hooks run after parse/link and before the final analysis/codegen. Emitted source
+is spliced into the file, reparsed, and re-analyzed in a bounded fixpoint (up to
+8 passes); each attribute application's hook runs once, while attributes on
+newly generated declarations run in the next pass. Hook execution is bounded
+(5,000,000 VM steps) and hook errors are reported as compile diagnostics at the
+attribute target (`CT5000` for hook failures). At runtime `Compile.*` is a no-op
+so modules containing hook bodies still load.
+
+**Attributes survive compiled modules:** when a module `.orbt` is imported,
+`CompiledReferenceLoader` reconstructs attribute contracts (including
+`@Attribute` marker, `@AttributeUsage`/named args, constructors, `<CompileTime>`
+hook methods, field/parameter attributes and `@Generic` parameters) from the
+compiled metadata. Attribute targets, typed argument validation, compile-time
+hooks, and runtime `Reflect.*` work identically whether the attribute contract
+comes from source or from a compiled module.
+
+### Compile-time Derives in `ContractStdlib`
+
+`libs/ContractStdlib/src/Derive/Derive.ct` ships Contract-written derive
+generators that use only `Compile.*` and ordinary Contract code:
+
+```ct
+import "path/to/ObjektRT.Derive.orbt"; // or import the .ct source
+
+<Derive(ToString, Equatable, Duplicate)>
+Contract Point {
+    x: int;
+    y: int;
+    name: string;
+
+    <Skip>
+    internalId: int;
+
+    constructor() { ... }
+
+    static fn Main() {
+        var a: Point = new Point();
+        var b: Point = a.duplicate();
+        IO.Println(a.to_string());
+        IO.Println(a.equals(b));
+    }
+}
+```
+
+- `Derive(ToString, Equatable, Duplicate, MathOps)` composes generators; the
+  single attributes `<ToString>`, `<Equatable>`, `<Duplicate>`, `<MathOps>` are
+  equivalent.
+- `ToString` generates `fn to_string() -> string`, `Equatable` generates
+  `fn equals(other: T) -> bool`, `Duplicate` generates
+  `fn duplicate() -> T` (requires a parameterless constructor).
+- `MathOps` generates field-wise `static fn Add/Sub/Mul/Div(a: T, b: T) -> T`
+  and `static fn Neg(a: T) -> T`; `Add`/`Sub`/`Mul`/`Div` mutate their first
+  argument field-by-field (matching `Vector2`/`Vector3`'s existing API).
+- `<Skip>` on a field excludes it from all derives.
+- Trait-style interface contracts `HasToString`, `HasEquality`, and
+  `HasDuplicate` are provided; a contract may inherit them and satisfy their
+  abstract methods with the derived methods.
+- Generic contracts keep their type parameters in generated signatures
+  (`fn equals(other: Cell<T>) -> bool`).
+- `DeriveSupport` exposes the string-building helpers; custom user attributes
+  can write their own `<CompileTime>` hooks with `Compile.TargetField*` to
+  build arbitrary derives in Contract.
+
+### Convention-Driven Testing (`ObjektRT.Testing`)
+
+`libs/ContractStdlib/src/Testing/Testing.ct` (project `ObjektRT.Testing.ctproj`)
+provides a `[Fact]`-free test style:
+
+```ct
+import "path/to/ObjektRT.Testing.orbt"; // or the .ct source
+
+<TestSuite>
+Contract MathTests {
+    static fn test_addition() {
+        Assert.EqualI(2 + 2, 4, "2 + 2");
+    }
+
+    static fn test_strings() {
+        Assert.EqualText("a" + "b", "ab", "concat");
+    }
+}
+```
+
+- `<TestSuite>` goes on the **contract**, once. Every static, zero-parameter
+  method whose name begins with `test_` is discovered automatically — no
+  per-test attribute.
+- The hook emits `static fn run_tests() -> int` returning the number of passing
+  tests, plus a `static fn Main()` when the suite has none, so `ccl file.ct`
+  runs the suite and fails if any test fails.
+- `Assert` provides `True`, `False`, `EqualI`, `EqualText`, `EqualB`, and
+  `Fail`. Failures record a counter and print a message; the runner continues
+  through all tests and reports `PASS test_*` / `FAIL test_*`.
+- `Assert.Reset()`, `Assert.FailureCount()` are available for custom runners.
+
+**Inspecting expanded source:** pass `--generate-sources[=<dir>]` to `ccl`,
+`ccl build`, or `ccl check` to write the post-hook source per file (default
+directory: `generated-sources` beside the source/project). Diagnostics from
+generated code are mapped back to the original declaration line, and the LSP
+runs the same hook pipeline with the same mapped diagnostics.
 
 ---
 
@@ -198,6 +384,13 @@ Contract Author : Attribute { ... }
 @Attribute
 class Author { ... }
 ```
+
+### `@__FieldAttribute` / `@__ParameterAttribute`
+
+Synthetic annotations that carry field-level and parameter-level attributes
+through the IR wire format for runtime reflection. `Reflect.Attributes` and
+`Reflect.MethodAttributes` filter them out; `Reflect.FieldAttributes` and
+`Reflect.ParameterAttributes` unpack them into `"Name(arg, ...)"` strings.
 
 ---
 
@@ -329,6 +522,12 @@ Reflect.Attributes(typeName) -> string[]
 
 Reflect.MethodAttributes(typeName, methodName) -> string[]
 // Returns all attributes on the method
+
+Reflect.FieldAttributes(typeName, fieldName) -> string[]
+// Returns all attributes on the field
+
+Reflect.ParameterAttributes(typeName, methodName, parameterIndex) -> string[]
+// Returns all attributes on the method parameter (IR parameter index; instance methods include 'this' at 0)
 ```
 
 Example:

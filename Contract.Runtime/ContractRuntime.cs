@@ -1,4 +1,4 @@
-﻿using System.Reflection;
+using System.Reflection;
 using Contract.Compiler.StandardLibrary;
 using ObjektRT.Core.Attributes;
 using ObjektRT.Core.Model;
@@ -32,6 +32,7 @@ public class ContractRuntime : IHostedRuntime
     public ContractRuntime()
     {
         _runtime = new ObjectRT.Runtime.Runtime();
+        _runtime.ClrResolver.LambdaInvoker = (handle, args) => _runtime.InvokeDelegate(handle, args);
         RegisterDefaultBindings();
     }
 
@@ -39,6 +40,7 @@ public class ContractRuntime : IHostedRuntime
     public ContractRuntime(ObjectRT.Runtime.Runtime inner)
     {
         _runtime = inner;
+        _runtime.ClrResolver.LambdaInvoker = (handle, args) => _runtime.InvokeDelegate(handle, args);
         RegisterDefaultBindings();
     }
 
@@ -63,6 +65,10 @@ public class ContractRuntime : IHostedRuntime
     /// </summary>
     public void RegisterDefaultBindings()
     {
+        // Compile-time API binding (no-op at runtime; present so modules that
+        // carry hook bodies still resolve their call targets).
+        RegisterBinding("Compile", typeof(Contract.Compiler.CompileBinding));
+
         // Auto-discover stdlib types via [ClassBinding] attribute scanning.
         var stdlibAssembly = typeof(ObjektRT.Stdlib.System.IO).Assembly;
         foreach (var type in TypeLoader.GetLoadableTypes(stdlibAssembly))
@@ -224,15 +230,24 @@ public class ContractRuntime : IHostedRuntime
                     continue;
                 if (attr.ArgIndices.Count == 0) continue;
 
+                // Named args arrive either single-encoded ("@Path=x.dll") or
+                // tokenized ("@Path", "=", "x.dll") — handle both, and never
+                // let the bare "=" separator token become the spec.
                 string spec = "";
-                foreach (var idx in attr.ArgIndices)
+                var argList = attr.ArgIndices.Select(idx => module.Resolve(idx)).ToList();
+                for (int ai = 0; ai < argList.Count; ai++)
                 {
-                    var arg = module.Resolve(idx);
+                    var arg = argList[ai];
                     if (arg.StartsWith("@Path=", System.StringComparison.Ordinal))
                         spec = arg["@Path=".Length..];
                     else if (arg.StartsWith("@Name=", System.StringComparison.Ordinal))
                         spec = arg["@Name=".Length..];
-                    else if (!arg.StartsWith("@", System.StringComparison.Ordinal))
+                    else if ((arg.Equals("@Path", System.StringComparison.OrdinalIgnoreCase)
+                              || arg.Equals("@Name", System.StringComparison.OrdinalIgnoreCase))
+                             && ai + 2 < argList.Count
+                             && argList[ai + 1] == "=")
+                        spec = argList[ai + 2];
+                    else if (!arg.StartsWith("@", System.StringComparison.Ordinal) && arg != "=")
                         spec = arg;
                     if (!string.IsNullOrEmpty(spec)) break;
                 }
@@ -365,7 +380,10 @@ public class ContractRuntime : IHostedRuntime
 
                 if (clrType == null)
                 {
-                    Console.Error.WriteLine($"[ClrImport] type '{typeName}' could not be resolved at runtime \u2014 no CLR type with that name is loaded (try an assembly-qualified name)");
+                    // Not an error by itself: bundles statically link every
+                    // facade type, most of which a given host never loads.
+                    // Types that are actually called fail at their call site
+                    // with the qualified name, which is the actionable signal.
                     continue;
                 }
 

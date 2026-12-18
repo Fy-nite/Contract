@@ -1,0 +1,12 @@
+Contract T {
+    static fn Main() {
+        var xs = [
+            1,
+            2,
+            3
+        var next: MissingType = 0;
+        var after = 4;
+    }
+}
+
+// EXPECT-ERROR: 7:9
