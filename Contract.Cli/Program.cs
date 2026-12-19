@@ -552,10 +552,65 @@ namespace Contract.Cli
             }
 
             Console.WriteLine($"Restoring {project.NuGetDependencies.Count} NuGet package(s)...");
-            var resolver = new NuGetResolver(projectRoot);
-            var count = resolver.RestoreAllAsync(project.NuGetDependencies).GetAwaiter().GetResult();
-            Console.WriteLine($"Done — {count} package(s) restored.");
+            var resolver = new NuGetResolver(project.RootPath ?? projectRoot);
+            var result = resolver.RestoreAllAsync(project.NuGetDependencies).GetAwaiter().GetResult();
+            if (!result.Success)
+            {
+                foreach (var error in result.Errors) Error(error);
+                return 1;
+            }
+            Console.WriteLine($"Done — {result.RestoredCount} package(s) restored.");
             return 0;
+        }
+
+        /// <summary>
+        /// Restores a project's NuGet dependencies when its lock is missing,
+        /// stale, or any restored package/assembly has disappeared. Returns
+        /// false (after reporting the restore errors) when restore failed.
+        /// </summary>
+        static bool EnsureNuGetRestored(Contract.Compiler.ContractProject project, bool announce = true)
+        {
+            if (project.NuGetDependencies == null || project.NuGetDependencies.Count == 0) return true;
+            if (string.IsNullOrEmpty(project.RootPath)) return true;
+            if (!NuGetResolver.NeedsRestore(project)) return true;
+
+            if (announce) Console.WriteLine("Restoring NuGet packages...");
+            var resolver = new NuGetResolver(project.RootPath);
+            var result = resolver.RestoreAllAsync(project.NuGetDependencies).GetAwaiter().GetResult();
+            if (!result.Success)
+            {
+                foreach (var error in result.Errors) Error(error);
+                return false;
+            }
+            if (announce) Console.WriteLine();
+            return true;
+        }
+
+        /// <summary>EnsureNuGetRestored for a project and its solution sub-projects.</summary>
+        static bool EnsureNuGetRestoredTree(Contract.Compiler.ContractProject project, HashSet<string>? visited = null)
+        {
+            visited ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string key = project.SettingsPath ?? project.RootPath ?? project.Name;
+            if (!visited.Add(key)) return true;
+            if (!EnsureNuGetRestored(project)) return false;
+
+            if (project.Projects != null && project.Projects.Count > 0 && project.RootPath != null)
+            {
+                foreach (var rel in project.Projects)
+                {
+                    string subPath = Path.Combine(project.RootPath, rel.Replace('/', Path.DirectorySeparatorChar));
+                    Contract.Compiler.ContractProject? sub = null;
+                    try { sub = Contract.Compiler.ContractProject.Load(subPath); }
+                    catch (FormatException ex) { Error(ex.Message); return false; }
+                    if (sub == null)
+                    {
+                        Error($"Sub-project not found: {rel}");
+                        return false;
+                    }
+                    if (!EnsureNuGetRestoredTree(sub, visited)) return false;
+                }
+            }
+            return true;
         }
 
         /// <summary>
@@ -836,19 +891,7 @@ Examples:
             }
 
             // ── Auto-restore NuGet packages if needed ──────────────────
-            if (project.NuGetDependencies?.Count > 0)
-            {
-                string nugetDir = Path.Combine(project.RootPath!, ".purr", "nuget");
-                bool needsRestore = project.NuGetDependencies.Any(dep =>
-                    !Directory.Exists(Path.Combine(nugetDir, dep.Name.ToLowerInvariant())));
-                if (needsRestore)
-                {
-                    Console.WriteLine("Restoring NuGet packages...");
-                    var resolver = new NuGetResolver(project.RootPath);
-                    resolver.RestoreAllAsync(project.NuGetDependencies).GetAwaiter().GetResult();
-                    Console.WriteLine();
-                }
-            }
+            if (!EnsureNuGetRestoredTree(project)) return 1;
 
             // ── Register installed .coi packages ───────────────────────
             // Publish the namespace → module maps of every installed package so
@@ -1134,6 +1177,7 @@ Examples:
                 return 1;
             }
 
+            if (!EnsureNuGetRestoredTree(project)) return 1;
             PreloadNuGetAssemblies(project.RootPath);
             if (project.Projects != null && project.Projects.Count > 0)
             {
@@ -2042,6 +2086,8 @@ Examples:
                 return 1;
             }
 
+            if (!EnsureNuGetRestoredTree(project)) return 1;
+
             string version = project.Version ?? "1.0.0";
             string outFile = output ?? $"{project.Name}.coi";
             // One namespace can span several modules (e.g. every ObjektRT.std
@@ -2138,6 +2184,7 @@ Examples:
         /// </summary>
         static string BuildProjectModule(Contract.Compiler.ContractProject project, string outDir)
         {
+            if (!EnsureNuGetRestoredTree(project)) throw new InvalidOperationException("NuGet restore failed.");
             PreloadNuGetAssemblies(project.RootPath);
 
             var diagnostics = new Contract.Compiler.Diagnostics.DiagnosticBag();

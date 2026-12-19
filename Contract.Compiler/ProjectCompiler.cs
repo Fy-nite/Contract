@@ -169,6 +169,13 @@ public static class ProjectCompiler
                 foreach (var path in CoiResolver.InstalledBindingAssemblies(projectRoot))
                     AddBindingPath(path);
             }
+            // NuGet-restored project assemblies are always part of the
+            // reference set (even when the caller pre-registered package
+            // binding paths): [ClassBinding] modules register through the
+            // symbol table, and every restored DLL is available to
+            // <ClrImport>/<AssemblyRef>/LinkAssemblies resolution by name.
+            foreach (var path in NuGetResolver.GetRestoredAssemblyPaths(projectRoot))
+                AddBindingPath(path);
         }
 
         if (options.ExtraBindingAssemblyPaths != null)

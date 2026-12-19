@@ -367,15 +367,21 @@ public class ContractRuntime : IHostedRuntime
                         }
                         catch (System.Exception) { /* reported below */ }
                     }
+                    // Compiled facades carry a bare/generated Path (V12.dll)
+                    // that need not exist next to the running host. Fall back
+                    // to the type if its assembly is already loaded (the V12
+                    // host registers V12/V12.Basic and the renderer payload).
+                    if (clrType == null)
+                        clrType = ResolveClrWithFallback(effectiveClr) ?? ResolveClrWithFallback(typeName);
                 }
                 else
                 {
                     clrType = ResolveClrWithFallback(effectiveClr) ?? ResolveClrWithFallback(typeName);
-                    if (clrType == null && !effectiveClr.Contains('`'))
-                    {
-                        for (int t = 1; t <= 4 && clrType == null; t++)
-                            clrType = ResolveClrWithFallback(effectiveClr + "`" + t);
-                    }
+                }
+                if (clrType == null && !effectiveClr.Contains('`'))
+                {
+                    for (int t = 1; t <= 4 && clrType == null; t++)
+                        clrType = ResolveClrWithFallback(effectiveClr + "`" + t);
                 }
 
                 if (clrType == null)

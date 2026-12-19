@@ -118,7 +118,20 @@ Each entry is a `PackageDependency` object:
 |---|---|
 | **Type** | `NuGetDependency[] \| null` |
 | **Default** | `null` |
-| **Description** | NuGet package dependencies. Each entry is downloaded from nuget.org during `ccl restore` and placed in the project-local `.purr/nuget/` directory. Restored assemblies are automatically available for `<ClrImport>` binding without explicit `Path:` arguments. |
+| **Description** | NuGet package dependencies. Each entry is restored during `ccl restore` (and automatically before `ccl build`/`ccl check` when anything is missing) into the global cache `$(PURR_HOME)/nuget/` and the project-local `.purr/nuget/` directory. Transitive dependencies are resolved from each package's `.nuspec`, including dependency-only metapackages such as `Finite.V12.All`. |
+
+Package lookup order:
+
+1. **Local feeds**: `$(PURR_HOME)/packages` (where `vcsdk sync` and `tools/pack-purr.ps1` publish `Finite.V12.*`), plus local directory sources from any `nuget.config` above the project or user-level NuGet config.
+2. **Local caches**: `$(PURR_HOME)/nuget` and the NuGet global packages folder (`NUGET_PACKAGES`, else `~/.nuget/packages`).
+3. **nuget.org** v3 flat-container as the online fallback.
+
+Restored managed assemblies are part of the project's reference set automatically:
+
+- `[ClassBinding]` modules (e.g. `V12.World`, `V12.Log` from `Finite.V12.Bindings`) are registered without `--bind`.
+- `<ClrImport>` resolves types from restored assemblies without `Path:`, and a `Path:` naming a restored assembly resolves by simple file name even when it is not next to the script.
+- `LinkAssemblies` simple names (e.g. `"V12"`, `"V12.Basic"`, `"V12.Paper"`) and `<AssemblyRef("Name")>` resolve from restored assemblies, so the NuGet metapackage can supply every CLR type used by a project.
+- No hand-copied DLLs in `bin/` or `obj/` are needed for compilation.
 
 Each entry is a `NuGetDependency` object:
 
@@ -126,10 +139,10 @@ Each entry is a `NuGetDependency` object:
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `Name` | `string` | `""` | NuGet package ID (e.g. `"Newtonsoft.Json"`, `"Serilog"`). |
-| `Version` | `string` | `"*"` | Semver version or range. `"*"` means latest. Supports exact (`"13.0.3"`), bracket ranges (`"[1.0.0, 2.0.0)"`), and minimum (`"1.0.0"`). Transitive dependencies are resolved automatically. |
+| `Name` | `string` | `""` | NuGet package ID (e.g. `"Newtonsoft.Json"`, `"Finite.V12.All"`, `"Serilog"`). |
+| `Version` | `string` | `"*"` | Semver version or range. `"*"` means the newest stable from local sources (falling back to newest prerelease); `"1.0.0-*"` selects the newest prerelease of 1.0.0. Supports exact (`"13.0.3"`), bracket ranges (`"[1.0.0, 2.0.0)"`), floating (`"1.0.0-*"`), and minimum (`"1.0.0"`). Transitive dependencies are resolved automatically. |
 
-Run `ccl restore` to download all listed packages, or `ccl build` will auto-restore missing packages before compilation.
+Run `ccl restore` to restore all listed packages explicitly, or `ccl build` / `ccl check` will auto-restore when the restore lock (`.purr/nuget/restore.lock.json`) is missing/stale or any restored package/assembly has disappeared. Restore failures are reported as errors and fail the build instead of cascading into later compile errors.
 
 ```ct
 // Example: use Newtonsoft.Json from NuGet
@@ -148,6 +161,38 @@ Contract Json {
   ]
 }
 ```
+
+### Executable referencing the V12 engine from NuGet
+
+`Finite.V12.All` is a dependency-only metapackage (it ships no assembly of its own) covering every V12 runtime module and `Finite.V12.Bindings`. Declare it under `NuGetDependencies` and name the assemblies to surface to Contract under `LinkAssemblies` (or use `<ClrImport>`/`<AssemblyRef>`):
+
+```json
+{
+  "Name": "MyGame",
+  "Type": "exe",
+  "Main": "scripts/Main.ct",
+  "Output": "bin",
+  "LinkAssemblies": ["V12", "V12.Basic"],
+  "NuGetDependencies": [
+    { "Name": "Finite.V12.All", "Version": "1.0.0" }
+  ]
+}
+```
+
+```ct
+import V12.Core;
+
+Contract MyGame {
+    static fn Main() {
+        var cube = new Element("cube");
+        cube.AddComponent(new BoxMesh());
+        GameRoot.SelectedWorld.AddElement(cube);
+        V12.Log.Info("cube spawned");
+    }
+}
+```
+
+`vcsdk build` invokes `ccl build`, which restores `Finite.V12.All` from the local Purr feed and compiles without looking for `V12*.dll` in `bin/` or `obj/`.
 
 ### `Projects`
 
@@ -256,4 +301,4 @@ The compiler compiles every `.ct` file in the project root and emits `bin/MyLib.
 }
 ```
 
-After running `ccl restore`, the NuGet assemblies are available for `<ClrImport>` binding automatically — no `Path:` argument needed.
+After running `ccl restore` (or letting `ccl build` auto-restore), the NuGet assemblies are available for `<ClrImport>` binding, `LinkAssemblies`/`<AssemblyRef>` resolution, and `[ClassBinding]` modules automatically — no `Path:` argument needed.

@@ -2,6 +2,20 @@
 
 All notable changes to this project since the last release are documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- NuGet restore now resolves local feeds as well as nuget.org: `$(PURR_HOME)/packages` (the feed `vcsdk sync` / `pack-purr.ps1` writes `Finite.V12.*` packages to), local directory sources from `nuget.config` files, and the local NuGet caches (`$(PURR_HOME)/nuget`, `NUGET_PACKAGES` / `~/.nuget/packages`). Versions support `*` (newest stable, prerelease fallback), floating `1.0.0-*`, exact, minimum, and bracket ranges; dependency-only metapackages such as `Finite.V12.All` resolve their full transitive graph from each `.nuspec`. Restore now extracts `lib/`/`ref/` assemblies and `runtimes/` trees, and writes `.purr/nuget/restore.lock.json`.
+
+- Restored NuGet assemblies are now first-class project references: `ProjectCompiler` (and the LSP through it) adds every locked assembly to the project's reference set, `[ClassBinding]` modules register without `--bind`, `<ClrImport>` resolves types and compiled-facade `Path:` file names from restored assemblies, and `LinkAssemblies` / `<AssemblyRef>` simple names (e.g. `V12`, `V12.Basic`, `V12.Paper`) resolve against NuGet-provided DLLs. A project can reference `Finite.V12.All` and compile with `ccl build` / `vcsdk build` without staging `V12*.dll` into `bin/` or `obj/`.
+
+### Changed
+
+- `ccl build`, `ccl check` and `ccl pack` auto-restore a project tree (including solution sub-projects) whenever the NuGet restore lock is absent/stale or any restored package/assembly has disappeared, repairing a partially deleted `.purr/nuget` tree before compilation. Restore failures are reported clearly and abort the command instead of letting the compiler fail with cascading missing-assembly errors.
+- Compiled facade modules are trusted for CLR method validation: older facade packages whose field-less instance facades (e.g. `IComponent`) lost their staticness no longer produce compiler error storms; the analyzer also repairs opposite-staticness method flags in place when the CLR method exists, and no longer forces field-less ClrImport contracts with real CLR instance methods to static.
+- `<ClrImport Type: ... Path: "X.dll">` resolves a bare/relative assembly file name from the project's reference assemblies (installed `.coi` bindings and NuGet-restored packages) when it is not next to the source file; the runtime registration has the same fallback to already-loaded assemblies.
+
 ## Release 1.0
 
 ### Added

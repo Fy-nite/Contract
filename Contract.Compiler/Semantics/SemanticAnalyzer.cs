@@ -1300,21 +1300,13 @@ namespace Contract.Compiler.Semantics
                 contract.AssemblyImportPath = assemblyPath;
             }
 
-            // A ClrImport contract that declares instance fields is an *instance
-            // facade*: its non-static `fn`s bind to CLR instance methods, its
-            // fields bind to CLR instance fields/properties, and a constructor
-            // binds to the CLR constructor. A facade without instance fields
-            // (the common static-method case) treats every member as static
-            // (call sites resolve through the type name).
+            // A ClrImport contract that declares instance fields/methods is an
+            // *instance facade*: its non-static `fn`s bind to CLR instance
+            // methods, its fields bind to CLR instance fields/properties, and a
+            // constructor binds to the CLR constructor. A facade with only
+            // static CLR methods (the common System.Math-style case) treats
+            // members written without `static` as static too.
             bool hasInstanceFields = contract.Fields.Any(f => !f.IsStatic);
-            if (!hasInstanceFields)
-            {
-                foreach (var member in contract.Members)
-                {
-                    if (member is FunctionDeclaration f && !f.IsStatic)
-                        f.IsStatic = true;
-                }
-            }
 
             // Best-effort compile-time check: try to resolve the CLR type.
             Type? clrType = null;
@@ -1352,25 +1344,30 @@ namespace Contract.Compiler.Semantics
                 var sourceDir = !string.IsNullOrEmpty(fileDir)
                     ? Path.GetDirectoryName(fileDir)
                     : Environment.CurrentDirectory;
-                var fullPath = Path.Combine(sourceDir ?? ".", assemblyPath);
-                if (!File.Exists(fullPath))
+                var fullPath = Path.IsPathRooted(assemblyPath)
+                    ? assemblyPath
+                    : Path.Combine(sourceDir ?? ".", assemblyPath);
+                System.Reflection.Assembly? importedAssembly = null;
+                if (_metadata != null)
+                    importedAssembly = _metadata.ResolveAssembly(assemblyPath, sourceDir);
+                if (importedAssembly == null && File.Exists(fullPath))
+                {
+                    _diagnostics.AddWarning(
+                        $"ClrImport could not load assembly '{assemblyPath}': metadata not available",
+                        attr.Line, attr.Column, contract.SourceFile);
+                    return;
+                }
+                if (importedAssembly == null)
                 {
                     Error(
-                        $"ClrImport assembly '{assemblyPath}' not found in source directory '{sourceDir}'",
+                        $"ClrImport assembly '{assemblyPath}' not found in source directory '{sourceDir}' " +
+                        "or among the project's restored/reference assemblies",
                         attr.Line, attr.Column, contract.SourceFile);
                     return;
                 }
                 try
                 {
-                    var assembly = _metadata?.LoadFromPath(fullPath);
-                    if (assembly == null)
-                    {
-                        _diagnostics.AddWarning(
-                            $"ClrImport could not load assembly '{assemblyPath}': metadata not available",
-                            attr.Line, attr.Column, contract.SourceFile);
-                        return;
-                    }
-                    clrType = ResolveWithTickFallback(assembly, effectiveClrName) ?? assembly.GetType(clrTypeName);
+                    clrType = ResolveWithTickFallback(importedAssembly, effectiveClrName) ?? importedAssembly.GetType(clrTypeName);
                 }
                 catch (Exception ex)
                 {
@@ -1397,6 +1394,33 @@ namespace Contract.Compiler.Semantics
                 return;
             }
 
+            if (!hasInstanceFields)
+            {
+                // Interfaces and field-less classes (e.g. a generated facade
+                // for IComponent) are still instance surfaces when the CLR
+                // type actually declares those methods on instances. Only
+                // force plain `fn`s static when they are not CLR instance
+                // methods (hand-written static facades like System.Math).
+                bool keepInstance = contract.Members
+                    .OfType<FunctionDeclaration>()
+                    .Where(f => !f.IsStatic)
+                    .Any(f => clrType.GetMethods(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance)
+                        .Any(m => m.Name.Equals(f.Name, StringComparison.Ordinal)
+                               && m.GetParameters().Length == f.Parameters.Count));
+                if (keepInstance)
+                {
+                    hasInstanceFields = true;
+                }
+                else
+                {
+                    foreach (var member in contract.Members)
+                    {
+                        if (member is FunctionDeclaration f && !f.IsStatic)
+                            f.IsStatic = true;
+                    }
+                }
+            }
+
             foreach (var member in contract.Members)
             {
                 if (member is not FunctionDeclaration func) continue;
@@ -1411,8 +1435,35 @@ namespace Contract.Compiler.Semantics
                 if (isInstance && !hasInstanceFields)
                     continue; // treated as static below (force-static path)
 
+                // Older compiled facade modules lost the instance/static flag
+                // on field-less CLR types (interfaces such as IComponent).
+                // Repair the synthesized declaration in place when the CLR
+                // method exists only with the opposite staticness.
+                if (overloads.Count == 0 && contract.IsExternal)
+                {
+                    var opposite = clrType
+                        .GetMethods(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static)
+                        .Where(m => m.Name.Equals(func.Name, StringComparison.Ordinal))
+                        .Where(m => m.IsStatic == isInstance)
+                        .ToList();
+                    if (opposite.Count > 0)
+                    {
+                        func.IsStatic = !func.IsStatic;
+                        func.IsInstance = !func.IsStatic;
+                        isInstance = !func.IsStatic;
+                        if (isInstance) hasInstanceFields = true;
+                        overloads = opposite;
+                    }
+                }
+
                 if (overloads.Count == 0)
                 {
+                    // Compiled facade modules are trusted generated artifacts;
+                    // an older package can carry members (or staticness) that
+                    // no longer match the current assembly (e.g. extension
+                    // methods folded into an interface facade). Do not turn
+                    // that into a compiler storm in consuming projects.
+                    if (contract.IsExternal) continue;
                     Error($"ClrImport type '{clrTypeName}' has no public {(isInstance ? "instance" : "static")} method named '{func.Name}'", func.Line, func.Column);
                     continue;
                 }

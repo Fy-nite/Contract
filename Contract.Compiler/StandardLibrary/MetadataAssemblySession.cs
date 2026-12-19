@@ -124,7 +124,17 @@ public sealed class MetadataAssemblySession : IDisposable
             string candidate = Path.IsPathRooted(name)
                 ? name
                 : Path.Combine(sourceDir ?? Environment.CurrentDirectory, name);
-            return LoadFromPath(candidate);
+            if (File.Exists(candidate)) return LoadFromPath(candidate);
+
+            // Compiled facades carry a bare file name (Path: "V12.dll") that
+            // was valid where they were generated, but not relative to the
+            // consuming script. Fall back to the same-named assembly in the
+            // project's reference set (installed .coi bindings, NuGet-restored
+            // packages, linked/binding assemblies).
+            string simple = Path.GetFileNameWithoutExtension(name);
+            if (_loadedBySimpleName.TryGetValue(simple, out var loadedByPath)) return loadedByPath;
+            if (_pathsBySimpleName.TryGetValue(simple, out var knownPath)) return LoadFromPath(knownPath);
+            return null;
         }
 
         if (_loadedBySimpleName.TryGetValue(name, out var loaded)) return loaded;

@@ -84,10 +84,14 @@ namespace Contract.Compiler
         public List<PackageDependency>? Dependencies { get; set; }
 
         /// <summary>
-        /// NuGet package dependencies. Each entry triggers a download from
-        /// nuget.org during <c>ccl restore</c>. Restored assemblies are
-        /// available for <c>&lt;ClrImport&gt;</c> binding without explicit
-        /// <c>Path:</c> arguments.
+        /// NuGet package dependencies. Restored during <c>ccl restore</c> (and
+        /// automatically when missing) from local feeds such as
+        /// <c>$(PURR_HOME)/packages</c> / <c>nuget.config</c> sources, local
+        /// caches, or nuget.org. Transitive dependencies and dependency-only
+        /// metapackages (e.g. <c>Finite.V12.All</c>) are resolved from the
+        /// package <c>.nuspec</c>. Restored assemblies are available to
+        /// <c>&lt;ClrImport&gt;</c>, <c>LinkAssemblies</c>,
+        /// <c>&lt;AssemblyRef&gt;</c>, and <c>[ClassBinding]</c> resolution.
         /// </summary>
         public List<NuGetDependency>? NuGetDependencies { get; set; }
 
