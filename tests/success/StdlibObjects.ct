@@ -1,28 +1,28 @@
 import __builtin.std;
 
+// List - void* maps to object using the low-level native List_n helper.
 Contract Program {
     static fn Main() {
-        // List — void* maps to object
-        var list = List.Create();
-        List.Add(list, 10);
-        List.Add(list, "hello");
-        List.Add(list, true);
-        IO.Println(List.Count(list));
-        IO.Println(List.Get(list, 0));
-        IO.Println(List.Get(list, 1));
-        List.RemoveAt(list, 0);
-        IO.Println(List.Get(list, 0));
-        IO.Println(List.Count(list));
+        var list = List_n.Create();
+        List_n.Add(list, 10);
+        List_n.Add(list, "hello");
+        List_n.Add(list, true);
+        IO.Println(List_n.Count(list));
+        IO.Println(List_n.Get(list, 0));
+        IO.Println(List_n.Get(list, 1));
+        List_n.RemoveAt(list, 0);
+        IO.Println(List_n.Get(list, 0));
+        IO.Println(List_n.Count(list));
 
-        // Dict
-        var dict = Dict.Create();
-        Dict.Set(dict, "name", "Ada");
-        Dict.Set(dict, "age", 36);
-        IO.Println(Dict.ContainsKey(dict, "name"));
-        IO.Println(Dict.Get(dict, "name"));
-        IO.Println(Dict.Count(dict));
-        Dict.Remove(dict, "name");
-        IO.Println(Dict.ContainsKey(dict, "name"));
+        // Dict - low-level native Dict_n helper.
+        var dict = Dict_n.Create();
+        Dict_n.Set(dict, "name", "Ada");
+        Dict_n.Set(dict, "age", 36);
+        IO.Println(Dict_n.ContainsKey(dict, "name"));
+        IO.Println(Dict_n.Get(dict, "name"));
+        IO.Println(Dict_n.Count(dict));
+        Dict_n.Remove(dict, "name");
+        IO.Println(Dict_n.ContainsKey(dict, "name"));
 
         // Array helper on a language array
         var nums: int[] = [5, 6, 7];
@@ -32,7 +32,7 @@ Contract Program {
         IO.Println(nums[2]);
 
         // object inference
-        let l2 = List.Create();
+        let l2 = List_n.Create();
         IO.Println(l2);
 
         // Time returns int64

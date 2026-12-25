@@ -1,5 +1,7 @@
 import __builtin.std;
 
+// SKIP-RUN: calls platform-specific native entry points (kernel32)
+
 // Regression test: integer literals must carry the I8 value tag when the
 // surrounding context expects `long`/`int64`. A `long` initialized with `0`,
 // a `0` literal passed to a `long` parameter, and a bodyless `-> long`

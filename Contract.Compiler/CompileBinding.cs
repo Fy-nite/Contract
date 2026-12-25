@@ -75,6 +75,9 @@ public sealed class HookEdit
     public string? AnchorFile { get; init; }
     public int AnchorLine { get; init; }
     public int AnchorColumn { get; init; }
+    /// <summary>Original 1-based location of the attribute application that requested this edit.</summary>
+    public int AttributeLine { get; init; }
+    public int AttributeColumn { get; init; }
 }
 
 /// <summary>Ambient state for one compile-time hook invocation.</summary>
@@ -91,6 +94,9 @@ internal sealed class CompileHookContext
     public int TargetExpandedLine { get; init; }
     public int TargetExpandedColumn { get; init; }
     public string AttributeName { get; init; } = "";
+    /// <summary>Original 1-based line/column of the attribute application.</summary>
+    public int AttributeLine { get; init; }
+    public int AttributeColumn { get; init; }
     public AttributeUsage? Attribute { get; init; }
     public string? AnchorFile { get; init; }
     public int AnchorLine { get; init; }
@@ -358,6 +364,8 @@ public static class CompileBinding
             AnchorFile = useTargetAnchor ? ctx.TargetFile : ctx.AnchorFile,
             AnchorLine = statement || useTargetAnchor ? ctx.TargetExpandedLine : ctx.AnchorLine,
             AnchorColumn = statement || useTargetAnchor ? ctx.TargetExpandedColumn : ctx.AnchorColumn,
+            AttributeLine = ctx.AttributeLine,
+            AttributeColumn = ctx.AttributeColumn,
         });
     }
 }

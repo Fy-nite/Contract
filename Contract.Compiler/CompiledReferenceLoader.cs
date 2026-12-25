@@ -105,6 +105,8 @@ public static class CompiledReferenceLoader
         public List<AttributeUsage> Usages { get; } = new();
         public bool IsAttributeType { get; set; }
         public List<string> GenericParameters { get; } = new();
+        public List<string> MethodTypeParameters { get; } = new();
+        public bool IsMonomorphized { get; set; }
         public Dictionary<string, List<AttributeUsage>> FieldAttributes { get; } = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, List<AttributeUsage>> ParameterAttributes { get; } = new(StringComparer.OrdinalIgnoreCase);
     }
@@ -227,6 +229,17 @@ public static class CompiledReferenceLoader
             {
                 foreach (var p in positional)
                     set.GenericParameters.Add(Unquote(p));
+                continue;
+            }
+            if (name.Equals("__TypeParameters", StringComparison.OrdinalIgnoreCase))
+            {
+                foreach (var p in positional)
+                    set.MethodTypeParameters.Add(Unquote(p));
+                continue;
+            }
+            if (name.Equals("__Monomorphized", StringComparison.OrdinalIgnoreCase))
+            {
+                set.IsMonomorphized = true;
                 continue;
             }
             if (name.Equals("__FieldAttribute", StringComparison.OrdinalIgnoreCase) && positional.Count >= 2)
@@ -440,6 +453,8 @@ public static class CompiledReferenceLoader
             }
             foreach (var m in cls.Methods)
             {
+                var methodAttrs = ReadCompiledAttributeSet(m.Attributes);
+                if (methodAttrs.IsMonomorphized) continue;
                 var fd = new FunctionDeclaration(m.Name, 1, 1)
                 {
                     IsStatic = m.IsStatic,
@@ -448,8 +463,9 @@ public static class CompiledReferenceLoader
                     ReturnType = TypeDescriptor.Parse(WireToLanguageType(m.ReturnType.Name)),
                     Access = Contract.Compiler.AST.AccessModifier.Public,
                 };
-                var methodAttrs = ReadCompiledAttributeSet(m.Attributes);
                 fd.Attributes.AddRange(methodAttrs.Usages);
+                foreach (var tp in methodAttrs.MethodTypeParameters)
+                    fd.TypeParameters.Add(tp);
                 bool isInstance = !m.IsStatic;
                 foreach (var p in m.Parameters)
                 {
@@ -466,6 +482,72 @@ public static class CompiledReferenceLoader
                 AttachParameterAttributes(fd.Parameters, methodAttrs);
                 contract.Members.Add(fd);
             }
+
+            // Reconstruct contract indexers from their synthesized accessor
+            // methods (__idx_get_N / __idx_set_N). The wire format stores only
+            // the accessor methods, so a compiled module's List<T>/Dict<K,V>
+            // indexers are otherwise invisible to `xs[i]`, `[key] = value`
+            // initializers, and callers that index a compiled contract.
+            var accessorMethods = new Dictionary<int, (ObjektRT.Core.AST.MethodNode? Get, ObjektRT.Core.AST.MethodNode? Set)>();
+            foreach (var m in cls.Methods)
+            {
+                int ordinal;
+                if (m.Name.StartsWith("__idx_get_", StringComparison.Ordinal)
+                    && int.TryParse(m.Name["__idx_get_".Length..], out ordinal))
+                {
+                    var cur = accessorMethods.TryGetValue(ordinal, out var existing) ? existing : (null, null);
+                    accessorMethods[ordinal] = (m, cur.Item2);
+                }
+                else if (m.Name.StartsWith("__idx_set_", StringComparison.Ordinal)
+                    && int.TryParse(m.Name["__idx_set_".Length..], out ordinal))
+                {
+                    var cur = accessorMethods.TryGetValue(ordinal, out var existing) ? existing : (null, null);
+                    accessorMethods[ordinal] = (cur.Item1, m);
+                }
+            }
+            foreach (var ordinal in accessorMethods.Keys.OrderBy(k => k))
+            {
+                var (getter, setter) = accessorMethods[ordinal];
+                if (getter == null && setter == null) continue;
+                var indexer = new IndexerDeclaration(1, 1)
+                {
+                    ContractName = contract.FullName,
+                    Access = Contract.Compiler.AST.AccessModifier.Public,
+                    GetterMethodName = getter?.Name ?? "",
+                    SetterMethodName = setter?.Name ?? "",
+                    GetterBody = getter != null ? new BlockStatement(1, 1) : null,
+                    SetterBody = setter != null ? new BlockStatement(1, 1) : null,
+                };
+                bool fromGetter = getter != null;
+                var paramSource = getter?.Parameters ?? setter?.Parameters;
+                if (paramSource != null)
+                {
+                    for (int pi = 0; pi < paramSource.Count; pi++)
+                    {
+                        var p = paramSource[pi];
+                        if (p.Name == "this") continue;
+                        // A setter-only indexer's last parameter is the
+                        // implicit `value`; getter parameters are all indices.
+                        if (!fromGetter && setter != null && pi == paramSource.Count - 1) continue;
+                        indexer.Parameters.Add(new Parameter(
+                            p.Name,
+                            TypeDescriptor.Parse(WireToLanguageType(p.ParameterType.Name)),
+                            1, 1));
+                    }
+                }
+                if (getter != null)
+                {
+                    indexer.ReturnType = TypeDescriptor.Parse(WireToLanguageType(getter.ReturnType.Name));
+                }
+                else if (setter != null && setter.Parameters.Count > 0)
+                {
+                    var valueParam = setter.Parameters[^1];
+                    indexer.ReturnType = TypeDescriptor.Parse(
+                        WireToLanguageType(valueParam.ParameterType.Name));
+                }
+                contract.Indexers.Add(indexer);
+            }
+
             // Skip if this contract was already synthesized from another module.
             if (!seenFullNames.Add(cls.Name)) continue;
             program.Contracts.Add(contract);
@@ -597,7 +679,7 @@ public static class CompiledReferenceLoader
         "byte", "sbyte", "short", "ushort", "uint", "int32", "float32", "float64",
         "uint8", "int8", "int16", "uint16", "uint32", "intptr", "uintptr", "nuint",
         // Generic unbound names are real types, not parameters.
-        "List", "Dict", "Delegate", "Attribute",
+        "Delegate", "Attribute",
         // Root reflection type (C#-style System.Type).
         "Type",
     };

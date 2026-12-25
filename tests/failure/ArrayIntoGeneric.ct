@@ -1,0 +1,15 @@
+import __builtin.std;
+
+// An array literal is an array, not a generic contract instance. Accepting it
+// for a generic type stored the CLR array handle in the variable and crashed
+// at runtime with "ldfld on external handle".
+Contract Box<T> {
+    constructor() { }
+}
+
+Contract Program {
+    static fn Main() {
+        var x: Box<int> = [1, 2, 3];
+        IO.Println(x);
+    }
+}

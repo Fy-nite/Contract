@@ -1,23 +1,24 @@
-// Shadowing: a user-declared contract replaces a same-named builtin module,
-// whether or not __builtin is imported — that is what keeps the door
-// open for a stdlib written in Contract itself.
-
 import __builtin.std;
 
-// User-written replacement for part of the stdlib (silly body, real slot).
-Contract List {
-    static fn First() -> string { return "user List"; }
+// Shadowing: a user-declared contract replaces a same-named builtin module,
+// whether or not __builtin is imported - that is what keeps the door open
+// for a stdlib written in Contract itself.
+
+// User-written replacement for part of the native helper stdlib (silly
+// body, real slot).
+Contract List_n {
+    static fn First() -> string { return "user List_n"; }
 }
 
 Contract Shadow {
     static fn Main() {
-        // User List wins over the imported builtin List.
-        IO.Println(List.First());                     // user List
+        // User List_n wins over the imported builtin List_n.
+        IO.Println(List_n.First());                     // user List_n
 
-        // The builtin stays reachable fully qualified.
-        var xs = __builtin.std.List.Create();
-        __builtin.std.List.Add(xs, 1);
-        __builtin.std.List.Add(xs, 2);
-        IO.Println(__builtin.std.List.Count(xs));     // 2
+        // The native helper stays reachable fully qualified.
+        var xs = __builtin.std.List_n.Create();
+        __builtin.std.List_n.Add(xs, 1);
+        __builtin.std.List_n.Add(xs, 2);
+        IO.Println(__builtin.std.List_n.Count(xs));     // 2
     }
 }

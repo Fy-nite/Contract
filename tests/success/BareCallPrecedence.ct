@@ -1,0 +1,27 @@
+import __builtin.std;
+
+// A bare call inside a contract resolves to that contract's own method
+// (or an inherited one) before any same-named method on another contract.
+// Regression: List<T>.First() bound Dict.Get once Dict declared Get.
+
+Contract Other {
+    fn Get(i: int) -> int {
+        return i * 100;
+    }
+}
+
+Contract Widget {
+    fn Get(i: int) -> int {
+        return i + 1;
+    }
+
+    fn Call() -> int {
+        return Get(41);
+    }
+}
+
+Contract Program {
+    static fn Main() {
+        IO.Println(new Widget().Call());   // 42, not 4100
+    }
+}

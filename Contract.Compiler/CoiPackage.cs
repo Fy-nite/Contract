@@ -272,11 +272,93 @@ namespace Contract.Compiler
                     }
                 }
 
+                // Also register every namespace actually declared by the
+                // package's modules. Pack manifests may only list a project's
+                // broad namespace (e.g. ObjektRT.std) while a module declares a
+                // sub-namespace (ObjektRT.std.Generics) that consumers import.
+                foreach (var modPath in manifest.Modules)
+                {
+                    string abs = System.IO.Path.Combine(pkgDir, modPath.Replace('/', System.IO.Path.DirectorySeparatorChar));
+                    if (!System.IO.File.Exists(abs)) continue;
+                    foreach (var ns in GetModuleNamespaces(abs))
+                        ImportResolver.RegisterCompiledNamespace(ns, abs);
+                }
+
                 string lib = System.IO.Path.Combine(pkgDir, "lib");
                 if (System.IO.Directory.Exists(lib)) roots.Add(lib);
                 roots.Add(pkgDir);
             }
             return roots;
+        }
+
+        private static readonly Dictionary<string, (long Ticks, long Length, List<string> Namespaces)> s_moduleNamespaceCache = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly object s_moduleNamespaceGate = new();
+
+        /// <summary>
+        /// Reads the dotted namespaces actually declared by the types in a
+        /// compiled module (<c>.orbt</c>/<c>.oil</c>/<c>.oir</c>). Nested classes
+        /// are folded into their enclosing type's namespace (sum-type variants
+        /// such as <c>option.Value</c> report <c>ObjektRT.std.Generics</c>, not
+        /// <c>ObjektRT.std.Generics.option</c>).
+        /// </summary>
+        public static IReadOnlyList<string> GetModuleNamespaces(string modulePath)
+        {
+            string full;
+            long ticks = 0, length = 0;
+            try
+            {
+                full = Path.GetFullPath(modulePath);
+                var info = new FileInfo(full);
+                if (!info.Exists) return Array.Empty<string>();
+                ticks = info.LastWriteTimeUtc.Ticks;
+                length = info.Length;
+            }
+            catch { return Array.Empty<string>(); }
+
+            lock (s_moduleNamespaceGate)
+            {
+                if (s_moduleNamespaceCache.TryGetValue(full, out var hit)
+                    && hit.Ticks == ticks && hit.Length == length)
+                    return hit.Namespaces;
+            }
+
+            var namespaces = new List<string>();
+            try
+            {
+                ObjektRT.Core.Model.ORBTModule module = Path.GetExtension(full).Equals(".orbt", StringComparison.OrdinalIgnoreCase)
+                    ? ObjektRT.Core.Serialization.OrbtFileReader.ReadFile(full)
+                    : ObjektRT.Core.Parsing.OilFileReader.ParseFile(full);
+
+                var typeNames = module.Types
+                    .Select(t => module.Resolve(t.NameIndex))
+                    .Where(n => !string.IsNullOrWhiteSpace(n))
+                    .ToList();
+                var typeSet = new HashSet<string>(typeNames, StringComparer.OrdinalIgnoreCase);
+                var nsSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var name in typeNames)
+                {
+                    string top = name;
+                    while (true)
+                    {
+                        int parentDot = top.LastIndexOf('.');
+                        if (parentDot <= 0) break;
+                        string prefix = top[..parentDot];
+                        if (!typeSet.Contains(prefix)) break;
+                        top = prefix;
+                    }
+                    int nsDot = top.LastIndexOf('.');
+                    if (nsDot > 0) nsSet.Add(top[..nsDot]);
+                }
+                namespaces = nsSet.OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList();
+            }
+            catch { namespaces = new List<string>(); }
+
+            lock (s_moduleNamespaceGate)
+            {
+                if (s_moduleNamespaceCache.Count > 512) s_moduleNamespaceCache.Clear();
+                s_moduleNamespaceCache[full] = (ticks, length, namespaces);
+            }
+            return namespaces;
         }
 
         /// <summary>Returns the absolute binding-assembly paths auto-provided by

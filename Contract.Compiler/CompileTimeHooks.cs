@@ -25,6 +25,14 @@ public sealed class ExpandedSourceFile
     public required string Source { get; init; }
     /// <summary>Expanded 1-based line number -> original 1-based line number.</summary>
     public required IReadOnlyList<int> LineToOriginal { get; init; }
+    /// <summary>True for lines inserted by compile-time hooks.</summary>
+    public IReadOnlyList<bool> GeneratedLines { get; init; } = Array.Empty<bool>();
+    /// <summary>Generated line -> original line of the attribute application that produced it.</summary>
+    public IReadOnlyList<int> GeneratedLineToOriginal { get; init; } = Array.Empty<int>();
+    /// <summary>Generated line -> original column of the attribute name that produced it.</summary>
+    public IReadOnlyList<int> GeneratedLineToOriginalColumn { get; init; } = Array.Empty<int>();
+    /// <summary>Generated line -> attribute name that produced it.</summary>
+    public IReadOnlyList<string?> GeneratedBy { get; init; } = Array.Empty<string?>();
 }
 
 /// <summary>
@@ -49,6 +57,10 @@ public sealed class CompileTimeSourceOverlay
         public required string OriginalSource;
         public string Text = "";
         public List<int> LineToOriginal = new();
+        public List<bool> Generated = new();
+        public List<int> GeneratedLineToOriginal = new();
+        public List<int> GeneratedColumnToOriginal = new();
+        public List<string?> GeneratedBy = new();
     }
 
     public CompileTimeSourceOverlay(IReadOnlyDictionary<string, string> sources)
@@ -59,13 +71,28 @@ public sealed class CompileTimeSourceOverlay
             try { full = ImportResolver.NormalizeAbsolutePath(path); } catch { full = path; }
             int lineCount = CountLines(source);
             var map = new List<int>(lineCount);
-            for (int i = 1; i <= lineCount; i++) map.Add(i);
+            var generated = new List<bool>(lineCount);
+            var generatedOrig = new List<int>(lineCount);
+            var generatedCol = new List<int>(lineCount);
+            var generatedBy = new List<string?>(lineCount);
+            for (int i = 1; i <= lineCount; i++)
+            {
+                map.Add(i);
+                generated.Add(false);
+                generatedOrig.Add(i);
+                generatedCol.Add(1);
+                generatedBy.Add(null);
+            }
             _files[full] = new MutableFile
             {
                 Path = full,
                 OriginalSource = source,
                 Text = source,
                 LineToOriginal = map,
+                Generated = generated,
+                GeneratedLineToOriginal = generatedOrig,
+                GeneratedColumnToOriginal = generatedCol,
+                GeneratedBy = generatedBy,
             };
         }
     }
@@ -83,6 +110,18 @@ public sealed class CompileTimeSourceOverlay
     public IReadOnlyDictionary<string, IReadOnlyList<int>> LineMaps
         => _files.ToDictionary(kv => kv.Key, kv => (IReadOnlyList<int>)kv.Value.LineToOriginal, PathComparer);
 
+    public IReadOnlyDictionary<string, IReadOnlyList<bool>> GeneratedLineMaps
+        => _files.ToDictionary(kv => kv.Key, kv => (IReadOnlyList<bool>)kv.Value.Generated, PathComparer);
+
+    public IReadOnlyDictionary<string, IReadOnlyList<int>> GeneratedLineToOriginalMaps
+        => _files.ToDictionary(kv => kv.Key, kv => (IReadOnlyList<int>)kv.Value.GeneratedLineToOriginal, PathComparer);
+
+    public IReadOnlyDictionary<string, IReadOnlyList<int>> GeneratedColumnToOriginalMaps
+        => _files.ToDictionary(kv => kv.Key, kv => (IReadOnlyList<int>)kv.Value.GeneratedColumnToOriginal, PathComparer);
+
+    public IReadOnlyDictionary<string, IReadOnlyList<string?>> GeneratedByMaps
+        => _files.ToDictionary(kv => kv.Key, kv => (IReadOnlyList<string?>)kv.Value.GeneratedBy, PathComparer);
+
     public IReadOnlyList<ExpandedSourceFile> Files
         => _files.Values.Select(f => new ExpandedSourceFile
         {
@@ -90,6 +129,10 @@ public sealed class CompileTimeSourceOverlay
             OriginalSource = f.OriginalSource,
             Source = f.Text,
             LineToOriginal = f.LineToOriginal,
+            GeneratedLines = f.Generated,
+            GeneratedLineToOriginal = f.GeneratedLineToOriginal,
+            GeneratedLineToOriginalColumn = f.GeneratedColumnToOriginal,
+            GeneratedBy = f.GeneratedBy,
         }).ToList();
 
     private MutableFile? Find(string? path)
@@ -110,9 +153,16 @@ public sealed class CompileTimeSourceOverlay
         return null;
     }
 
+    /// <summary>True when the overlay tracks edits for this source file.</summary>
+    public bool Tracks(string? path) => Find(path) != null;
+
     public string? GetSource(string path) => Find(path)?.Text;
     public string? GetOriginalSource(string path) => Find(path)?.OriginalSource;
     public IReadOnlyList<int>? GetLineMap(string path) => Find(path)?.LineToOriginal;
+    public IReadOnlyList<bool>? GetGeneratedLines(string path) => Find(path)?.Generated;
+    public IReadOnlyList<int>? GetGeneratedLineToOriginal(string path) => Find(path)?.GeneratedLineToOriginal;
+    public IReadOnlyList<int>? GetGeneratedColumnToOriginal(string path) => Find(path)?.GeneratedColumnToOriginal;
+    public IReadOnlyList<string?>? GetGeneratedBy(string path) => Find(path)?.GeneratedBy;
 
     /// <summary>Maps an expanded 1-based line number back to the original source line.</summary>
     public int MapLineToOriginal(string? path, int expandedLine)
@@ -165,7 +215,7 @@ public sealed class CompileTimeSourceOverlay
 
         // Resolve each edit to a concrete file + insertion offset, then group
         // edits that land at the same offset so their order is preserved.
-        var resolved = new List<(MutableFile File, int Offset, List<string> Lines, int MapLine, HookEdit Edit)>();
+        var resolved = new List<(MutableFile File, int Offset, List<string> Lines, int MapLine, int GenLine, int GenColumn, string? GenBy, HookEdit Edit)>();
         foreach (var edit in edits)
         {
             string? filePath = edit.Kind == HookEditKind.Declaration ? edit.TargetFile : (edit.AnchorFile ?? edit.TargetFile);
@@ -219,7 +269,9 @@ public sealed class CompileTimeSourceOverlay
                 emitted.Add(line.Length == 0 ? "" : indent + line);
 
             int mapLine = edit.TargetLine > 0 ? edit.TargetLine : 1;
-            resolved.Add((file, offset, emitted, mapLine, edit));
+            int genLine = edit.AttributeLine > 0 ? edit.AttributeLine : mapLine;
+            int genCol = edit.AttributeColumn > 0 ? edit.AttributeColumn : 1;
+            resolved.Add((file, offset, emitted, mapLine, genLine, genCol, edit.AttributeName, edit));
         }
 
         if (resolved.Count == 0) return false;
@@ -236,11 +288,20 @@ public sealed class CompileTimeSourceOverlay
                 int offset = sameOffset.Key;
                 bool append = offset >= file.Text.Length;
                 var allLines = new List<string>();
+                var allGenLines = new List<int>();
+                var allGenCols = new List<int>();
+                var allGenBys = new List<string?>();
                 int mapLine = 1;
                 foreach (var item in sameOffset)
                 {
                     if (allLines.Count == 0) mapLine = item.MapLine;
-                    allLines.AddRange(item.Lines);
+                    foreach (var emittedLine in item.Lines)
+                    {
+                        allLines.Add(emittedLine);
+                        allGenLines.Add(item.GenLine);
+                        allGenCols.Add(item.GenColumn);
+                        allGenBys.Add(item.GenBy);
+                    }
                 }
 
                 string prefix = file.Text[..offset];
@@ -257,14 +318,40 @@ public sealed class CompileTimeSourceOverlay
                 foreach (char c in prefix) if (c == '\n') insertLineIndex++;
 
                 var newMap = new List<int>(file.LineToOriginal.Count + allLines.Count);
+                var newGen = new List<bool>(file.Generated.Count + allLines.Count);
+                var newGenLine = new List<int>(file.GeneratedLineToOriginal.Count + allLines.Count);
+                var newGenCol = new List<int>(file.GeneratedColumnToOriginal.Count + allLines.Count);
+                var newGenBy = new List<string?>(file.GeneratedBy.Count + allLines.Count);
+
                 newMap.AddRange(file.LineToOriginal.Take(insertLineIndex));
+                newGen.AddRange(file.Generated.Take(insertLineIndex));
+                newGenLine.AddRange(file.GeneratedLineToOriginal.Take(insertLineIndex));
+                newGenCol.AddRange(file.GeneratedColumnToOriginal.Take(insertLineIndex));
+                newGenBy.AddRange(file.GeneratedBy.Take(insertLineIndex));
+
                 for (int i = 0; i < allLines.Count; i++)
+                {
                     newMap.Add(Math.Max(1, Math.Min(mapLine, Math.Max(1, file.LineToOriginal.Count))));
+                    newGen.Add(true);
+                    newGenLine.Add(allGenLines[i]);
+                    newGenCol.Add(allGenCols[i]);
+                    newGenBy.Add(allGenBys[i]);
+                }
                 if (insertLineIndex < file.LineToOriginal.Count)
+                {
                     newMap.AddRange(file.LineToOriginal.Skip(insertLineIndex));
+                    newGen.AddRange(file.Generated.Skip(insertLineIndex));
+                    newGenLine.AddRange(file.GeneratedLineToOriginal.Skip(insertLineIndex));
+                    newGenCol.AddRange(file.GeneratedColumnToOriginal.Skip(insertLineIndex));
+                    newGenBy.AddRange(file.GeneratedBy.Skip(insertLineIndex));
+                }
 
                 file.Text = prefix + inserted + suffix;
                 file.LineToOriginal = newMap;
+                file.Generated = newGen;
+                file.GeneratedLineToOriginal = newGenLine;
+                file.GeneratedColumnToOriginal = newGenCol;
+                file.GeneratedBy = newGenBy;
             }
         }
 
@@ -475,6 +562,9 @@ public static class CompileTimeHookRunner
         /// <summary>Expanded-source anchor line/column for the enclosing contract/struct.</summary>
         public int AnchorLine { get; init; }
         public int AnchorColumn { get; init; }
+        /// <summary>Original location of the attribute application (name start).</summary>
+        public int AttributeLine { get; init; }
+        public int AttributeColumn { get; init; }
         public required AttributeUsage Attribute { get; init; }
         public ContractDeclaration? OwnerContract { get; init; }
         public StructDeclaration? OwnerStruct { get; init; }
@@ -670,6 +760,8 @@ public static class CompileTimeHookRunner
                     TargetExpandedLine = target.ExpandedLine,
                     TargetExpandedColumn = target.ExpandedColumn,
                     AttributeName = target.Attribute.Name,
+                    AttributeLine = target.AttributeLine,
+                    AttributeColumn = target.AttributeColumn,
                     Attribute = target.Attribute,
                     AnchorFile = target.AnchorFile,
                     AnchorLine = target.AnchorLine,
@@ -782,6 +874,12 @@ public static class CompileTimeHookRunner
             string file, int line, int column, string? anchorFile, int anchorLine, int anchorColumn,
             ContractDeclaration? ownerContract = null, StructDeclaration? ownerStruct = null)
         {
+            // Only declarations from source files participating in this
+            // compilation are hook targets. External declarations synthesized
+            // from compiled modules (.orbt/.oil) have no source file to edit
+            // and were already expanded when they were compiled.
+            if (string.IsNullOrEmpty(file) || !overlay.Tracks(file)) return;
+
             foreach (var attr in attributes)
             {
                 if (attr.Name.Equals("CompileTime", StringComparison.OrdinalIgnoreCase)
@@ -792,7 +890,11 @@ public static class CompileTimeHookRunner
                     || attr.Name.Equals("ShadowBinding", StringComparison.OrdinalIgnoreCase)
                     || attr.Name.Equals("AssemblyRef", StringComparison.OrdinalIgnoreCase))
                     continue;
-                string targetFile = string.IsNullOrEmpty(attr.SourceFile) ? file : attr.SourceFile!;
+                string targetFile = string.IsNullOrEmpty(attr.SourceFile) || !overlay.Tracks(attr.SourceFile)
+                    ? file
+                    : attr.SourceFile!;
+                int attrLine = attr.Line > 0 ? overlay.MapLineToOriginal(targetFile, attr.Line) : overlay.MapLineToOriginal(file, line);
+                int attrColumn = attr.Column > 0 ? attr.Column + 1 : column;
                 list.Add(new AttributeTarget
                 {
                     Kind = kind,
@@ -806,6 +908,8 @@ public static class CompileTimeHookRunner
                     AnchorFile = anchorFile,
                     AnchorLine = anchorLine,
                     AnchorColumn = anchorColumn,
+                    AttributeLine = attrLine,
+                    AttributeColumn = attrColumn,
                     Attribute = attr,
                     OwnerContract = ownerContract,
                     OwnerStruct = ownerStruct,
@@ -826,6 +930,7 @@ public static class CompileTimeHookRunner
 
         foreach (var contract in program.Contracts)
         {
+            if (contract.IsExternal) continue;
             string file = contract.SourceFile ?? "";
             AddAttributes(contract.Attributes, "contract", contract.Name, contract.FullName,
                 file, contract.Line, contract.Column, file, contract.Line, contract.Column,
@@ -886,6 +991,7 @@ public static class CompileTimeHookRunner
 
         foreach (var structDecl in program.Structs)
         {
+            if (structDecl.IsExternal) continue;
             string file = structDecl.SourceFile ?? "";
             AddAttributes(structDecl.Attributes, "struct", structDecl.Name, structDecl.FullName,
                 file, structDecl.Line, structDecl.Column, file, structDecl.Line, structDecl.Column,
@@ -907,6 +1013,7 @@ public static class CompileTimeHookRunner
 
         foreach (var enumDecl in program.Enums)
         {
+            if (enumDecl.IsExternal) continue;
             string file = enumDecl.SourceFile ?? "";
             AddAttributes(enumDecl.Attributes, "enum", enumDecl.Name, enumDecl.FullName,
                 file, enumDecl.Line, enumDecl.Column, null, 0, 0);
@@ -914,6 +1021,7 @@ public static class CompileTimeHookRunner
 
         foreach (var fn in program.Functions)
         {
+            if (fn.IsExternal) continue;
             string file = fn.SourceFile ?? "";
             AddAttributes(fn.Attributes, "function", fn.Name, fn.Name,
                 file, fn.Line, fn.Column, null, 0, 0);

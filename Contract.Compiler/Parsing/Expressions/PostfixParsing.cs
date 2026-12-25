@@ -68,7 +68,7 @@ namespace Contract.Compiler.Expressions.Internal
                         {
                             if (current.Length > 0) argTexts.Add(current.ToString());
                             ctx.Advance();
-                            if (ctx.Check(TokenType.LParen) || ctx.Check(TokenType.DoubleColon))
+                            if (ctx.Check(TokenType.LParen) || ctx.Check(TokenType.DoubleColon) || ctx.Check(TokenType.LBrace))
                                 result = new List<TypeDescriptor>(argTexts.ConvertAll(TypeDescriptor.Parse));
                             else
                             {
@@ -96,7 +96,7 @@ namespace Contract.Compiler.Expressions.Internal
                             if (depth == 0)
                             {
                                 if (current.Length > 0) argTexts.Add(current.ToString());
-                                if (ctx.Check(TokenType.LParen) || ctx.Check(TokenType.DoubleColon))
+                                if (ctx.Check(TokenType.LParen) || ctx.Check(TokenType.DoubleColon) || ctx.Check(TokenType.LBrace))
                                     result = new List<TypeDescriptor>(argTexts.ConvertAll(TypeDescriptor.Parse));
                                 else
                                 {

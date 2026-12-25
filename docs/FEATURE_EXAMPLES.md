@@ -1,4 +1,4 @@
-﻿# Feature Examples
+# Feature Examples
 
 Companion to [FEATURE_PROPOSALS.md](FEATURE_PROPOSALS.md)  one worked example per
 proposal, numbered to match its sections. **These use proposed syntax and do not
@@ -68,13 +68,14 @@ type Shape {
 }
 
 import __builtin.std;
+import ObjektRT.std.Generics;
 
 Contract Areas {
     static fn Main() {
-        let shapes: List<Shape> = List.Create();
-        List.Add(shapes, Shape.Circle(2.0));
-        List.Add(shapes, Shape.Rect(3.0, 4.0));
-        List.Add(shapes, Shape.Unit);
+        let shapes: List<Shape> = new List<Shape>();
+        shapes.Add(Shape.Circle(2.0));
+        shapes.Add(Shape.Rect(3.0, 4.0));
+        shapes.Add(Shape.Unit);
 
         var total: double = 0.0;
         for (s in shapes) {                    // §5 for-in
@@ -141,6 +142,7 @@ Contract Directory {
 
 ```text
 import __builtin.std;
+import ObjektRT.std.Generics;
 
 Contract Loops {
     static fn Main() {
@@ -148,21 +150,21 @@ Contract Loops {
         for (i in 0..=10 by 2) { IO.Print(i); } // 0246810
         IO.Println();
 
-        let names: List<string> = List.Create();
-        List.Add(names, "ada");
-        List.Add(names, "grace");
+        let names: List<string> = new List<string>();
+        names.Add("ada");
+        names.Add("grace");
         for (name in names) { IO.Println(name); } // no Count/Get juggling
 
-        let scores: Dict<string, int> = Dict.Create();
-        Dict.Set(scores, "ada", 99);
-        Dict.Set(scores, "grace", 100);
+        let scores: Dict<string, int> = new Dict<string, int>();
+        scores.Set("ada", 99);
+        scores.Set("grace", 100);
         for (k, v in scores) { IO.Println(k + "=" + Convert.ToString(v)); }
     }
 }
 ```
 
 Lowering note: ranges desugar to the existing C-style `for`; collection loops
-lower to index protocol calls on List/Dict/arrays  no runtime changes.
+use the enumerator pattern for Contract List/Dict, index access for arrays.
 
 ## §6 Interfaces
 
@@ -191,9 +193,9 @@ Contract Square : Drawable {
 
 Contract Gallery {
     static fn Main() {
-        let wall: List<Drawable> = List.Create();  // interface as type argument
-        List.Add(wall, new Circle(1.0));
-        List.Add(wall, new Square(2.0));
+        let wall: List<Drawable> = new List<Drawable>();  // interface as type argument
+        wall.Add(new Circle(1.0));
+        wall.Add(new Square(2.0));
 
         for (d in wall) { d.Draw(); }
         // (o)
@@ -208,22 +210,19 @@ Contract Gallery {
 // PROPOSAL §7  built on the delegate machinery that already ships.
 
 import __builtin.std;
+import ObjektRT.std.Generics;
 
 Contract Pipeline {
     static fn Main() {
-        let nums: List<int> = List.Create();
-        List.Add(nums, 1);
-        List.Add(nums, 2);
-        List.Add(nums, 3);
-        List.Add(nums, 4);
+        let nums: List<int> = new List<int> { 1, 2, 3, 4 };
 
-        let squares: List<int> = nums |> fun xs -> List.Map(xs, fun x -> x * x);
-        let evens: List<int>   = List.Filter(nums, fun x -> x % 2 == 0);
-        let sum: int           = List.Reduce(nums, fun (acc, x) -> acc + x, 0);
+        let squares: List<int> = nums.Map(fun (x: int) -> x * x);
+        let evens: List<int>   = nums.Filter(fun (x: int) -> x % 2 == 0);
+        let sum: int = nums.Reduce(fun (acc: int, x: int) -> acc + x, 0);
 
-        IO.Println(List.Count(squares));  // 4
-        IO.Println(List.Count(evens));    // 2
-        IO.Println(sum);                  // 10
+        IO.Println(squares.Count());        // 4
+        IO.Println(evens.Count());          // 2
+        IO.Println(sum);                    // 10
     }
 }
 ```
@@ -440,8 +439,8 @@ Contract Meta {
         let expr = quote(x + 1);
         IO.Println(expr);          // BinOp(+, Ident(x), Lit(1))
 
-        let env: Dict<string, object> = Dict.Create();
-        Dict.Set(env, "x", 41);
+        let env: Dict<string, object> = new Dict<string, object>();
+        env.Set("x", 41);
         IO.Println(eval(expr, env));   // 42
     }
 }
@@ -684,11 +683,11 @@ parameter types via Random, reports the failing seed and minimal shrink.
 
 Contract Probe {
     static fn Main() {
-        var keep: List<int> = List.Create();
+        var keep: List<int> = new List<int>();
 
         for obj in GC.Objects() {
             match (obj) {
-                o is List<int> => IO.Println("list, size " + List.Count(o)),
+                o is List<int> list => IO.Println("list, size " + list.Count()),
                 _ => ()
             };
         }

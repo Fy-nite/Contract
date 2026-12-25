@@ -1,5 +1,7 @@
 import __builtin.std;
 
+// SKIP-RUN: deliberately divides by zero (compile-level test)
+
 Contract Counter {
     count: int;
 

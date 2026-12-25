@@ -1,12 +1,13 @@
 import __builtin.std;
+import ObjektRT.std.Generics;
 
 // The (key, value) pair form requires KeyValuePair-shaped elements;
 // a List<int> iterates plain ints, so the pair form is an error there.
 
 Contract Program {
     static fn Main() {
-        let xs: List<int> = List.Create();
-        List.Add(xs, 1);
+        let xs: List<int> = new List<int>();
+        xs.Add(1);
         for (k, v in xs) { IO.Println(k); }
     }
 }

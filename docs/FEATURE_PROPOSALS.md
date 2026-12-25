@@ -9,7 +9,7 @@ Shipped since this document was written: §1 match expressions, §2 sum types
 with compile-time exhaustive checking, §3 if-as-expression, §4 null-safe
 operators (`?.`, `??`), §5 for-in iteration (parenthesized headers:
 `for (x in xs)`, `for (k, v in d)`), §6 interfaces via contract multiple
-inheritance (no new keyword), §7 List.Map/Filter/Reduce, §14 `is` type tests
+inheritance (no new keyword), §7 List_n.Map/Filter/Reduce, §14 `is` type tests
 with pattern variables, and §15 comptime constants (`const` / contract-scope
 `let`). Builtin modules are no longer implicitly global —
 they live under a reserved `__builtin.` root reachable by import or full
@@ -172,7 +172,7 @@ interface-typed variables dispatch to the most-derived override.
 
 ## 7. Higher-order stdlib functions — SHIPPED
 
-`List.Map/Filter/Reduce` built directly on the shipped delegate mechanism
+`List_n.Map/Filter/Reduce` built directly on the shipped delegate mechanism
 (`Delegates.ct` exercises everything required today). Host-side natives invoke
 the Contract delegate per element via `InvokeDelegate`.
 

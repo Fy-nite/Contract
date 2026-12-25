@@ -113,20 +113,18 @@ tell which line of their `.ct` caused it.
 - Friendlier wrappers for the common host-dispatch errors (say which facade
   type and member name were involved, and what the receiver actually held).
 
-**Found while testing lambda caching (not yet fixed).** Locals declared in a
-contract constructor are not registered in the method's local table:
-`MethodBuilder.Local` only adds to `_method?.Locals`, and `ConstructorNode`
-has no `Locals` list. So `let x = 5;` inside a constructor emits `stloc x`
-with no `local x` declaration; at runtime the slot resolves to a stale or
-out-of-range index (`local N out of range`, or reads back as nil). Fix:
-give `ConstructorNode` a locals list, make `MethodBuilder.Local` populate it,
-and serialize/resolve constructor locals like method locals.
+**Fixed.** Locals declared in a contract constructor used to be dropped from
+the method's local table: `MethodBuilder.Local` only added to `_method?.Locals`,
+and `ConstructorNode` had no `Locals` list, so `let x = 5;` inside a constructor
+emitted `stloc x` with no `local x` declaration (reading back as nil or
+`local N out of range`). `ConstructorNode` now carries `Locals`, the builder
+populates it, and the text-IR/data serializers round-trip it.
 
 ---
 
 ## 5. REPL / scratchpad
 
-**Problem.** Trying a `String.Split` or a `List.Map` requires a file with
+**Problem.** Trying a `String.Split` or a `List_n.Map` requires a file with
 `import __builtin.std;` and `Contract Program { static fn Main() { ... } }`
 plus a compile cycle. High ceremony for exploratory use.
 
@@ -318,7 +316,7 @@ Ideas around that:
   a lazily-initialized static field `__lambda_cache_N` on the hosting
   contract/Global class per non-capturing lambda site and reuses that delegate
   instead of emitting `newobj Delegate` at every evaluation (e.g.
-  `List.Map(xs, fun x -> x * 2)` in a loop allocates once). Capturing lambdas
+  `List_n.Map(xs, fun x -> x * 2)` in a loop allocates once). Capturing lambdas
   and lambdas inside generic contracts (materialized per instantiation) keep
   the per-evaluation allocation. Next step: avoid per-creation delegate
   allocation for capturing lambdas too (intern by target + display identity,

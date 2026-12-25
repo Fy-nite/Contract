@@ -106,8 +106,8 @@ Contract Dog : Animal {
 
 The base type is recorded in the IR as declarative metadata
 (`class Dog : Animal`), and the runtime stores it as the type's base index when
-the base is declared in the same module. Virtual dispatch through base types is
-not implemented yet.
+the base is declared in the same module. Calls on a base-typed value dispatch
+virtually to the most-derived override at runtime.
 
 ## Attributes
 
@@ -165,7 +165,8 @@ struct Point {
 ```
 
 Arguments are string, integer, float, or boolean literals (strings keep their
-quotes). Attribute applications on fields are not supported yet.
+quotes). Attributes can be applied to contracts, structs, enums, constructors,
+functions, fields, parameters and indexers.
 
 ### How attributes compile
 
@@ -518,8 +519,9 @@ Type names are **case-insensitive**: `Int`, `String`, and `int` all refer to the
 
 A contract with member functions and (optionally) instance fields acts as a
 class. Instances are created with `new ContractName()` — this works whether or
-not the contract declares fields — and non-static member functions are
-instance methods that receive the receiver implicitly:
+not the contract declares fields — and `ContractName(args)` is accepted as
+shorthand for `new ContractName(args)`. A bare call resolves to a function or
+lambda first; otherwise a matching contract/struct name constructs an instance.
 
 ```ct
 Contract Counter {
@@ -663,28 +665,98 @@ them with `FieldInfo.IsStatic`. Structs do not support static fields yet.
 
 ### Generic Collections
 
-`List<T>` and `Dict<K, V>` can be written with generic syntax. They are
-**type-erased**: at runtime the value is an `object` handle, and the element
-types exist only for compile-time checking and signatures.
+`List<T>` and `Dict<K, V>` are Contract collections in the
+`ObjektRT.std.Generics` namespace. Import that namespace to use them. They are
+backed by the low-level native helpers (`List_n`, `Dict_n`) and keep the same
+object handles, so they interoperate with host APIs through
+`JsonValues.AsDict`/`AsList` (see JSON below) or the `store: object` wrap
+constructor:
 
 ```ct
-var nums: List<int> = List.Create();
-List.Add(nums, 10);
-List.Add(nums, 20);
-IO.Println(List.Count(nums));   // 2
-IO.Println(List.Get(nums, 1));  // 20
+import ObjektRT.std.Generics;
 
-var scores: Dict<string, int> = Dict.Create();
-Dict.Set(scores, "ada", 95);
-Dict.Set(scores, "grace", 100);
-IO.Println(Dict.Get(scores, "ada"));            // 95
-IO.Println(Dict.ContainsKey(scores, "grace"));  // true
+var nums: List<int> = new List<int>();
+nums.Add(10);
+nums.Add(20);
+IO.Println(nums.Count());   // 2
+IO.Println(nums.Get(1));    // 20
+
+var scores: Dict<string, int> = new Dict<string, int>();
+scores.Set("ada", 95);
+scores.Set("grace", 100);
+IO.Println(scores.Get("ada"));            // 95
+IO.Println(scores.ContainsKey("grace"));  // true
 ```
 
-`List<T>` and `Dict<K, V>` are the erased native bindings. `[i]` array-style
-indexing compiles to a *contract indexer* (see "Indexers" below) only when the
-receiver is a user contract that declares one; the raw natives expose
-`List.Get` / `List.Set` directly.
+`List<T>` exposes `Add(value)`, `AddRange(values)`, `Get(index)`,
+`Set(index, value)`, `Count()`, `RemoveAt(index)`, `Contains(value)`,
+`IndexOf(value)`, `Clear()`, `First()`, `Last()`, `ForEach(action)`,
+`Map(transform)`, `Filter(predicate)`, `Reduce(reducer, initial)`,
+`Any(predicate)`, `All(predicate)`, `Find(predicate)`, `GetEnumerator()`,
+`Native()`, and an indexer (`list[i]`).
+`Dict<K, V>` exposes `Add(key, value)`, `Set(key, value)`, `Get(key)`,
+`ContainsKey(key)`, `Remove(key)`, `Count()`, `Clear()`, `Keys()`,
+`Values()`, `TryGetValue(key)`, `GetEnumerator()`, `Native()`, and an
+indexer (`dict[key]`). Both types follow the enumerator pattern, so
+`for (x in xs)` and `for (k, v in dict)` work like any other contract.
+
+The higher-order helpers on `List<T>` are ordinary Contract methods, and
+generic functions (including generic methods such as `Map<R>`) are
+monomorphized per concrete type-argument tuple, so a real `List<int>` /
+`List<string>` result is constructed:
+
+```ct
+var nums: List<int> = new List<int> { 1, 2, 3, 4 };
+var doubled: List<int> = nums.Map(fun (x: int) -> x * 2);
+var evens: List<int> = nums.Filter(fun (x: int) -> x % 2 == 0);
+var total: int = nums.Reduce(fun (acc: int, x: int) -> acc + x, 0);
+IO.Println(nums.Any(fun (x: int) -> x > 3));   // true
+IO.Println(nums.All(fun (x: int) -> x > 0));   // true
+IO.Println(nums.Find(fun (x: int) -> x > 2));  // 3
+```
+
+`Stack<T>`, `Queue<T>`, and `HashSet<T>` complete the Contract collection
+family (all iterable through the enumerator pattern):
+
+```ct
+var st: Stack<int> = new Stack<int>();
+st.Push(1);
+st.Push(2);
+IO.Println(st.Peek());          // 2
+IO.Println(st.Pop());           // 2
+IO.Println(st.Count());         // 1
+
+var q: Queue<string> = new Queue<string>();
+q.Enqueue("a");
+q.Enqueue("b");
+IO.Println(q.Dequeue());        // a
+IO.Println(q.Peek());           // b
+
+var set: HashSet<int> = new HashSet<int>();
+IO.Println(set.Add(1));         // true
+IO.Println(set.Add(1));         // false
+IO.Println(set.Contains(1));    // true
+IO.Println(set.Remove(1));      // true
+```
+
+C#-style initializers work with these collections. Collection entries call
+`Add`; `Dict` accepts both 2-argument `Add(key, value)` entries and
+`[key] = value` indexer entries:
+
+```ct
+var nums: List<int> = new List<int> { 10, 20, 30 };
+var more: List<int> = List<int> { 1, 2, 3 };      // constructor-call shorthand
+var scores: Dict<string, int> = new Dict<string, int> {
+    ["ada"] = 95,
+    ["grace"] = 100,
+};
+var pairs: Dict<string, int> = new Dict<string, int> { { "a", 1 }, { "b", 2 } };
+```
+
+The lower-level untyped native helpers remain available as `List_n` and
+`Dict_n` under `__builtin.std` (see [List_n, Dict_n, Array, and object types](#list_n-dict_n-array-and-object-types));
+`Stack_n`, `Queue_n`, and `HashSet_n` back the corresponding Contract
+collections.
 
 Generic types are valid in signatures, so helpers can take and return typed
 collections:
@@ -692,13 +764,12 @@ collections:
 ```ct
 fn sum(xs: List<int>) -> int {
     var total: int = 0;
-    for (var i: int = 0; i < List.Count(xs); i = i + 1) {
-        total += List.Get(xs, i);
+    for (var i: int = 0; i < xs.Count(); i = i + 1) {
+        total += xs.Get(i);
     }
     return total;
 }
 ```
-
 ### Structs
 
 Structs are value-like records. They can be declared at the top level or inside
@@ -765,6 +836,35 @@ var p = new Point(3, 4);   // x = 3, y = 4
 
 The analyzer validates that a constructor with the matching arity exists.
 
+### Initializers (`{ ... }`)
+
+A construction can be followed by a C#-style initializer list. It works on
+`new Type(args) { ... }`, on `new Type { ... }` (the empty `()` is optional
+before `{`), and on the constructor-call shorthand `Type(args) { ... }` /
+`Type { ... }` (including generic forms such as `Box<int> { value = 1 }`).
+
+```ct
+var p = new Point { x = 3, y = 7 };      // object initializer (fields)
+var q = Point(1, 2) { y = 9 };          // shorthand + override one field
+var b = new Box<int>(5) { value = 6 };  // generic contract instantiation
+var bag = new Bag { [2] = 99 };         // indexer setter entry
+var xs = new List<int> { 1, 2, 3 };     // collection entries call Add(item)
+```
+
+Entry forms (comma-separated, trailing comma allowed):
+
+- `field = value` - assigns an instance field on the constructed contract or
+  struct.
+- `value` - collection element: calls the contract's instance `Add(value)`.
+- `{ arg1, arg2 }` - multi-argument collection element (`Add(arg1, arg2)`; for
+  `Dict<K, V>` this calls `Add(key, value)`).
+- `[index] = value` / `[i, j] = value` - indexer setter entry (for
+  `Dict<K, V>` this uses the `Dict` indexer setter).
+
+Initializers may chain: `new Point(1, 2) { y = 9 }`, and nested constructions
+are ordinary expressions (`new Outer { inner = new Inner { x = 1 } }`).
+Initializer lists are rejected on array allocations and on external/native
+facades.
 ## Enums
 
 An `enum` declares named integer constants that fold to their zero-based
@@ -1376,7 +1476,7 @@ var value: int = add(5, 3);
 
 See [STYLE_GUIDE.md](STYLE_GUIDE.md) for how the functional style relates to
 the procedural/OOP style, when to choose each, and the functional standard
-library (`List.Map/Filter/Reduce`, `Option<T>`, `Result<T, E>`, `Enumerable`).
+library (`Option<T>`, `Result<T, E>`, `Enumerable`, and the Contract `List<T>.Map/Filter/Reduce` helpers or native `List_n` equivalents).
 
 ### Lambda Functions
 
@@ -1779,6 +1879,33 @@ one namespace. `import __builtin;` makes both `std` and `ObjektRT` addressable
 for dotted access. The one Contract-specific binding, `Reflect`, is hosted by
 `Contract.Runtime`.
 
+### Contract stdlib namespaces
+
+The Contract-written stdlib modules in `libs/ContractStdlib` share one
+namespace tree:
+
+| Namespace | Contents |
+|---|---|
+| `ObjektRT.std.Debugging` | `Logger<T>` |
+| `ObjektRT.std.Generics` | `List<T>`, `Dict<K, V>`, `Stack<T>`, `Queue<T>`, `HashSet<T>`, their enumerators, `Stream<T>`, `JsonValue`, `JsonValues`, `option<T>`, `Result<V, E>`, `IEnumerator<T>`, `IEnumerable<T>` |
+| `ObjektRT.std.Math` | `Math` |
+| `ObjektRT.std.VectorMath` | `Vector2`, `Vector3` |
+| `ObjektRT.std.Memory` | `ManagedPtr<T>` |
+| `ObjektRT.std.Security` | `Hash`, `Hmac`, `Random`, `Rng`, `TimingSafe` |
+| `ObjektRT.Core` | `Type`, `DateTime` |
+| `ObjektRT.Core.Bindings` | `TypeBinding`, `BoundInstance`, `ILBinder` |
+| `ObjektRT.Core.Builder` | `IRBuilder`, AST node contracts and child builders |
+| `ObjektRT.Derive` | derive attributes and generators |
+| `ObjektRT.Testing` | `Assert`, `TestSuite` |
+
+In source compilations, import the specific sub-namespace (for example
+`import ObjektRT.std.Generics;` or `import ObjektRT.std.Security;`). An
+installed `.coi` package also maps ancestor prefixes, so `import ObjektRT.std;`
+loads the whole `ObjektRT.std` subtree.
+
+The native `List_n` / `Dict_n` / `Stack_n` / `Queue_n` / `HashSet_n` helpers
+remain under `__builtin.std`.
+
 ### Memory Module
 
 The `Memory` library lives in the Contract stdlib under the
@@ -1930,118 +2057,139 @@ var pickS: string = Random.ChoiceString(["a", "b", "c"]);
 var inc: int = Random.NextIntInclusive(10); // 0..10
 ```
 
-### List, Dict, Array, and object types
+### List_n, Dict_n, Array, and object types
 
-`List`, `Dict`, and `Array` work with `object` handles — values the runtime
-manages but the language has no named type for (the C++ native API represents
-these as `void*`). Create a handle with `...Create()`, store it in an inferred
-`object` variable, and pass it back to the module functions:
+The language-facing `List<T>` and `Dict<K, V>` contracts are backed by
+`ObjektRT.std.Generics`. Under them, `List_n` and `Dict_n` are the low-level
+native helpers over opaque `object` handles (the C++ native API represents
+these as `void*`). Host APIs such as `Json.Parse` return these raw native
+handles; use `List_n` / `Dict_n` with them:
 
 ```ct
-var list = List.Create();          // list: object
-List.Add(list, 10);
-List.Add(list, "hello");
-IO.Println(List.Count(list));      // 2
-IO.Println(List.Get(list, 0));     // 10
-List.RemoveAt(list, 0);
+var list = List_n.Create();          // list: object
+List_n.Add(list, 10);
+List_n.Add(list, "hello");
+IO.Println(List_n.Count(list));      // 2
+IO.Println(List_n.Get(list, 0));     // 10
+List_n.RemoveAt(list, 0);
 
-var dict = Dict.Create();
-Dict.Set(dict, "name", "Ada");
-Dict.ContainsKey(dict, "name");    // true
-IO.Println(Dict.Get(dict, "name"));
-Dict.Remove(dict, "name");
+var dict = Dict_n.Create();
+Dict_n.Set(dict, "name", "Ada");
+Dict_n.ContainsKey(dict, "name");    // true
+IO.Println(Dict_n.Get(dict, "name"));
+Dict_n.Remove(dict, "name");
 
 // The Array module works on language arrays:
 var nums: int[] = [5, 6, 7];
-IO.Println(Array.Length(nums));    // 3
+IO.Println(Array.Length(nums));      // 3
 Array.Set(nums, 2, 9);
 ```
 
-`List` methods: `Create`, `Add(list, item)`, `Get(list, index)`,
-`Set(list, index, item)`, `Count(list)`, `RemoveAt(list, index)`. In typed
-code these are usually written with their generic forms — see
-[Generic Collections](#generic-collections).
+`List_n` methods: `Create`, `Add(list, item)`, `Get(list, index)`,
+`Set(list, index, item)`, `Count(list)`, `RemoveAt(list, index)`,
+`Contains`, `Remove`, `IndexOf`, `Insert`, `Clear`, `Sort`, `Reverse`,
+`ToArray`, `Map`, `Filter`, `Reduce`.
 
-`Dict` methods: `Create`, `Set(dict, key, value)`, `Get(dict, key)`,
-`ContainsKey(dict, key)`, `Remove(dict, key)`, `Keys(dict)`, `Count(dict)`.
+`Dict_n` methods: `Create`, `Set(dict, key, value)`, `Get(dict, key)`,
+`ContainsKey(dict, key)`, `Remove(dict, key)`, `Keys(dict)`,
+`Values(dict)`, `Count(dict)`, `Clear(dict)`, `TryGetValue(dict, key)`.
 
-`Array` methods: `Length(arr)`, `Get(arr, index)`, `Set(arr, index, value)`.
-
-Additional collection helpers:
-
-```ct
-// List
-List.Contains(list, item);   // true when present
-List.Remove(list, item);     // removes first occurrence; returns true when present
-List.IndexOf(list, item);    // index or -1
-List.Insert(list, index, item);
-List.Clear(list);
-List.Sort(list);             // in place
-List.Reverse(list);          // in place
-var arr = List.ToArray(list);
-
-// Dict
-var vals = Dict.Values(dict);  // array of values
-Dict.Clear(dict);
-
-// Array
-Array.Contains(arr, value);    // true when present
-Array.IndexOf(arr, value);     // index or -1
-Array.Reverse(arr);            // in place
-Array.Sort(arr);               // in place
-Array.Copy(src, srcIdx, dst, dstIdx, count);
-Array.Fill(arr, value);
-Array.Sum(arr);  Array.Min(arr);  Array.Max(arr);  Array.Average(arr);
-```
-
+`Array` methods: `Length(arr)`, `Get(arr, index)`, `Set(arr, index, value)`,
+`Contains(arr, value)`, `IndexOf(arr, value)`, `Reverse(arr)`, `Sort(arr)`,
+`Copy(src, srcIdx, dst, dstIdx, count)`, `Fill(arr, value)`, `Sum`, `Min`,
+`Max`, `Average`.
 ### Stack, Queue, HashSet
 
+The typed collections live in `ObjektRT.std.Generics` and use the generic
+Contract API shown in [Generic Collections](#generic-collections). The
+low-level native helpers backing them are `Stack_n`, `Queue_n`, and
+`HashSet_n`:
+
 ```ct
-// Stack (LIFO)
-var st = Stack.Create();
-Stack.Push(st, 1);
-Stack.Push(st, 2);
-IO.Println(Stack.Pop(st));     // 2
-IO.Println(Stack.Peek(st));    // 1
-IO.Println(Stack.Count(st));   // 1
-Stack.Contains(st, 1);         // true
-Stack.Clear(st);
+// Stack_n (LIFO raw helper)
+var st = Stack_n.Create();
+Stack_n.Push(st, 1);
+Stack_n.Push(st, 2);
+IO.Println(Stack_n.Pop(st));     // 2
+IO.Println(Stack_n.Peek(st));    // 1
+IO.Println(Stack_n.Count(st));   // 1
+Stack_n.Contains(st, 1);         // true
+Stack_n.Clear(st);
 
-// Queue (FIFO)
-var q = Queue.Create();
-Queue.Enqueue(q, 1);
-Queue.Enqueue(q, 2);
-IO.Println(Queue.Dequeue(q));  // 1
-IO.Println(Queue.Peek(q));     // 2
-IO.Println(Queue.Count(q));    // 1
-Queue.Contains(q, 2);          // true
-Queue.Clear(q);
+// Queue_n (FIFO raw helper)
+var q = Queue_n.Create();
+Queue_n.Enqueue(q, 1);
+Queue_n.Enqueue(q, 2);
+IO.Println(Queue_n.Dequeue(q));  // 1
+IO.Println(Queue_n.Peek(q));     // 2
+IO.Println(Queue_n.Count(q));    // 1
+Queue_n.Contains(q, 2);          // true
+Queue_n.Get(q, 0);               // 2
+Queue_n.Clear(q);
 
-// HashSet (unique elements)
-var hs = HashSet.Create();
-HashSet.Add(hs, "x");          // true (newly added)
-HashSet.Contains(hs, "x");     // true
-HashSet.Remove(hs, "x");       // true
-IO.Println(HashSet.Count(hs)); // 0
-var elems = HashSet.ToArray(hs);
+// HashSet_n (unique elements raw helper)
+var hs = HashSet_n.Create();
+HashSet_n.Add(hs, "x");          // true (newly added)
+HashSet_n.Contains(hs, "x");     // true
+HashSet_n.Remove(hs, "x");       // true
+IO.Println(HashSet_n.Count(hs)); // 0
+var elems = HashSet_n.ToArray(hs);
 ```
 
 ### JSON
 
-`Json.Parse` turns a JSON string into a `Dict`/`List` handle (or a scalar), and
+`Json.Parse` turns a JSON string into a native `Dict_n`/`List_n` handle (or a scalar), and
 `Json.Serialize` turns a value back into a JSON string. JSON objects become
-`Dict` handles, arrays become `List` handles, and scalars become
+`Dict_n` handles, arrays become `List_n` handles, and scalars become
 string / int / double / bool / null.
 
 ```ct
 var obj = Json.Parse("{\"name\":\"Ada\",\"age\":36}");
-IO.Println(Dict.Get(obj, "name"));   // Ada
-IO.Println(Dict.Get(obj, "age"));    // 36
+IO.Println(Dict_n.Get(obj, "name")); // Ada
+IO.Println(Dict_n.Get(obj, "age"));  // 36
 IO.Println(Json.Serialize(obj));     // {"name":"Ada","age":36}
 
 var list = Json.Parse("[1, 2, 3]");
-IO.Println(List.Count(list));        // 3
+IO.Println(List_n.Count(list));      // 3
 ```
+
+`JsonValues` (`ObjektRT.std.Generics`) wraps those native handles with the
+typed Contract collections, zero-copy, so the full `Dict`/`List` API works on
+parsed values and they can be serialized back:
+
+```ct
+import ObjektRT.std.Generics;
+
+var obj = JsonValues.AsDict(Json.Parse("{\"name\":\"Ada\",\"age\":36}"));
+IO.Println(obj.Get("name"));        // Ada
+obj["city"] = "London";
+IO.Println(Json.Serialize(JsonValues.ToNativeDict(obj)));
+
+var list = JsonValues.AsList(Json.Parse("[10, 20, 30]"));
+IO.Println(list.Count());          // 3
+list.Add(40);
+IO.Println(Json.Serialize(JsonValues.ToNativeList(list)));
+```
+
+`JsonValue` is the typed JSON facade: `JsonValue.Parse(text)` wraps a handle
+zero-copy, `Kind()` reports `"object"`, `"array"`, `"string"`, `"number"`,
+`"bool"`, or `"null"`, and the `Is*` / `As*` / `Get` / `Set` / `At` / `Count`
+methods read and edit it without dropping to raw handles:
+
+```ct
+var doc = JsonValue.Parse("{\"name\":\"Ada\",\"age\":36,\"scores\":[3,5]}");
+IO.Println(doc.Kind());                       // object
+IO.Println(doc.Get("name").AsString());       // Ada
+IO.Println(doc.Get("age").AsInt());           // 36
+IO.Println(doc.Get("scores").At(1).AsInt());  // 5
+IO.Println(doc.HasKey("age"));                // true
+doc.Set("city", JsonValue.From("London"));
+IO.Println(doc.Serialize());
+```
+
+The native JSON helpers `Json.Kind(value)`, `Json.AsInt(value)`,
+`Json.AsDouble(value)`, `Json.AsString(value)`, and `Json.AsBool(value)` are
+available for raw handles as well.
 
 ### Path and Directory
 
@@ -2195,8 +2343,8 @@ Contract Person {
 }
 ```
 
-> `new` currently supports the no-argument form `new Type()`. Constructor
-> parameters can be declared but are not yet passed through the call site.
+> `new Type(args)` passes its arguments through to the constructor; `new Type()`
+> with no constructor still allocates a default instance.
 
 ## Complete Example
 

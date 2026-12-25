@@ -18,6 +18,14 @@ public class ParsedFile
     public required string Source { get; init; }
     public required List<Token> Tokens { get; init; }
     public required Program Program { get; init; }
+    /// <summary>True for lines in <see cref="Program"/> inserted by compile-time hooks.</summary>
+    public IReadOnlyList<bool>? GeneratedLines { get; init; }
+    /// <summary>Generated expanded line (1-based) -> original attribute-application line.</summary>
+    public IReadOnlyList<int>? GeneratedLineToOriginal { get; init; }
+    /// <summary>Generated expanded line -> original attribute-name column.</summary>
+    public IReadOnlyList<int>? GeneratedColumnToOriginal { get; init; }
+    /// <summary>Generated expanded line -> attribute name that produced it.</summary>
+    public IReadOnlyList<string?>? GeneratedBy { get; init; }
 }
 
 /// <summary>The outcome of compiling one document: merged program, per-file artifacts, diagnostics.</summary>
@@ -67,6 +75,17 @@ public class CompilationService
     /// standalone file path) for incremental reuse of parsed ASTs/analysis.</summary>
     private readonly Dictionary<string, ProjectCompileResult> _lastCompiled =
         new(StringComparer.OrdinalIgnoreCase);
+
+    private static T? LookupMap<T>(Dictionary<string, T> maps, string path) where T : class
+    {
+        if (maps.TryGetValue(path, out var direct)) return direct;
+        string key = ProjectCompiler.PathKey(path);
+        foreach (var kv in maps)
+        {
+            if (ProjectCompiler.PathKey(kv.Key) == key) return kv.Value;
+        }
+        return null;
+    }
 
     /// <summary>Drops cached incremental state (e.g. after installing/removing packages).</summary>
     public void InvalidateCache() => _lastCompiled.Clear();
@@ -237,6 +256,10 @@ public class CompilationService
                     Source = sourceForEditor,
                     Tokens = tokensForEditor,
                     Program = file.Program,
+                    GeneratedLines = LookupMap(compiled.GeneratedSourceLines, file.Path),
+                    GeneratedLineToOriginal = LookupMap(compiled.GeneratedLineToOriginal, file.Path),
+                    GeneratedColumnToOriginal = LookupMap(compiled.GeneratedColumnToOriginal, file.Path),
+                    GeneratedBy = LookupMap(compiled.GeneratedBy, file.Path),
                 };
             }
 

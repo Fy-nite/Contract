@@ -1,0 +1,32 @@
+import __builtin.std;
+import ObjektRT.std.Generics;
+
+// Invalid initializer forms must produce diagnostics rather than emit broken
+// code: unknown fields, non-construction calls, array allocations, read-only
+// index entries, and wrong collection entry shapes.
+
+Contract Pt {
+    x: int;
+}
+
+Contract ReadOnly {
+    constructor() { }
+    this(i: int) -> int {
+        get { return i; }
+    }
+}
+
+Contract Program {
+    static fn Main() {
+        var a = new Pt { y = 1 };
+        var b = foo() { 1 };
+        var c = new int[2] { 1, 2 };
+        var d = new ReadOnly { [0] = 5 };
+        var e = new List<int> { [1, 2] = 5 };
+        var f = new Dict<string, int> { 1, 2 };
+    }
+
+    static fn foo() -> int {
+        return 0;
+    }
+}

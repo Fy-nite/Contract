@@ -78,6 +78,37 @@ namespace Contract.Compiler
             }
         }
 
+        /// <summary>Snapshot of every registered namespace → compiled-module map
+        /// (the installed <c>.coi</c> packages). Used by the language server to
+        /// offer package namespaces, types and modules in completion even before
+        /// the importing file names them.</summary>
+        public static IReadOnlyDictionary<string, IReadOnlyList<string>> GetCompiledNamespaces()
+        {
+            lock (s_compiledNamespaces)
+            {
+                var result = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
+                foreach (var (key, list) in s_compiledNamespaces)
+                    result[key] = list.ToArray();
+                return result;
+            }
+        }
+
+        /// <summary>Every still-existing compiled module file registered by any
+        /// namespace (deduped, deterministic path order).</summary>
+        public static IReadOnlyList<string> GetCompiledModules()
+        {
+            lock (s_compiledNamespaces)
+            {
+                var files = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var list in s_compiledNamespaces.Values)
+                    foreach (var p in list)
+                        if (File.Exists(p)) files.Add(Path.GetFullPath(p));
+                var sorted = new List<string>(files);
+                sorted.Sort(StringComparer.OrdinalIgnoreCase);
+                return sorted;
+            }
+        }
+
         /// <summary>Resolves a registered compiled-module namespace, or null.
         /// Returns the first still-existing module for single-file consumers that
         /// only need one path. Sub-namespaces are aggregated, matching

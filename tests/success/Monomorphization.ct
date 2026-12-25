@@ -1,0 +1,69 @@
+import __builtin.std;
+import ObjektRT.std.Generics;
+
+// Generic functions are monomorphized per call-site type-argument tuple, so
+// type parameters are concrete inside the specialized body (a generic function
+// returning List<R> really constructs List<int> / List<string>, not List<object>).
+Contract Program {
+    static fn Main() {
+        var ints = MakeList(10);
+        ints.Add(20);
+        IO.Println(ints.Count());        // 2
+        IO.Println(ints.Get(0));         // 10
+        IO.Println(ints.Get(1));         // 20
+
+        var words = MakeList("hi");
+        words.Add("there");
+        IO.Println(words.Get(0));        // hi
+        IO.Println(words.Get(1));        // there
+
+        var boxed = MakeBox(7);
+        IO.Println(boxed.get());         // 7
+
+        IO.Println(Reflect.HasType("Box<int32>"));    // true
+        IO.Println(Reflect.HasType("Box<double>"));   // false
+
+        IO.Println(ApplyTwice(5, fun (n: int) -> n + 2));   // 9
+        IO.Println(ApplyTwice("a", fun (s: string) -> s + "!")); // a!!
+
+        // Generic method on a generic contract, including a specialization
+        // whose type argument is the contract's own type parameter (Keep).
+        IO.Println(new Box<int>(3).Map(fun (x: int) -> "n=" + Convert.ToString(x)).get()); // n=3
+        IO.Println(new Box<int>(4).Keep().get());     // 4
+        IO.Println(new Box<string>("z").Keep().get()); // z
+    }
+
+    static fn ApplyTwice<T>(x: T, f: (T) -> T) -> T {
+        return f(f(x));
+    }
+
+    static fn MakeList<T>(first: T) -> List<T> {
+        var result = new List<T>();
+        result.Add(first);
+        return result;
+    }
+
+    static fn MakeBox<T>(value: T) -> Box<T> {
+        return new Box<T>(value);
+    }
+}
+
+Contract Box<T> {
+    public value: T;
+
+    constructor(v: T) {
+        this.value = v;
+    }
+
+    fn get() -> T {
+        return this.value;
+    }
+
+    fn Map<U>(f: (T) -> U) -> Box<U> {
+        return new Box<U>(f(this.value));
+    }
+
+    fn Keep() -> Box<T> {
+        return this.Map(fun (x: T) -> x);
+    }
+}

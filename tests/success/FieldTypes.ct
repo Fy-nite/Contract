@@ -1,4 +1,5 @@
 import __builtin.std;
+import ObjektRT.std.Generics;
 
 // Valid field types: built-ins, arrays, generics, struct types, Delegate<T>.
 struct Point {

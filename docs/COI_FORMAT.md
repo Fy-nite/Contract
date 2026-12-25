@@ -168,6 +168,11 @@ the registry is also cached in the global `~/.purr/cache/<name>/<version>/`.
 
 
 
+The manifest namespace map is advisory: at install time the resolver also reads
+each compiled module's declared type namespaces and registers them, so older
+packages and project-level broad namespaces still resolve sub-namespace imports
+such as `ObjektRT.std.Generics` / `ObjektRT.std.Memory`.
+
 ### At compile / run / bundle time
 
 When a package is installed, the compiler and runtime auto-wire it:

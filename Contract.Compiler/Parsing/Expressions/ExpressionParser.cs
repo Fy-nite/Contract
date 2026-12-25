@@ -313,6 +313,8 @@ namespace Contract.Compiler.Expressions
                                 }
                             }
                             ctx.Consume(TokenType.RParen, "Expected ')' after arguments");
+                            if (ctx.Check(TokenType.LBrace))
+                                call.Initializer = ParseInitializerList(ctx, host);
                             expr = call;
                         }
                         else if (ctx.Match(TokenType.DoubleColon))
@@ -330,6 +332,24 @@ namespace Contract.Compiler.Expressions
                             {
                                 ctx.AddError("Left side of '::' must be a module identifier", expr.Line, expr.Column);
                             }
+                        }
+                        else if (ctx.Check(TokenType.LBrace))
+                        {
+                            // Generic constructor-call shorthand with an initializer:
+                            // Box<int> { value = 1 } / List<int> { 1, 2, 3 }.
+                            var typePath = PostfixHelpers.TryGetDottedPath(expr);
+                            if (typePath != null)
+                            {
+                                var newExpr = new NewExpression(typePath, expr.Line, expr.Column);
+                                newExpr.TypeArguments.AddRange(genArgs);
+                                newExpr.Initializer.AddRange(ParseInitializerList(ctx, host));
+                                expr = newExpr;
+                            }
+                            else
+                            {
+                                ctx.AddError("Generic initializer shorthand requires a type name", expr.Line, expr.Column);
+                            }
+                            looping = false;
                         }
                         else
                         {
@@ -354,6 +374,8 @@ namespace Contract.Compiler.Expressions
                         }
                     }
                     ctx.Consume(TokenType.RParen, "Expected ')' after arguments");
+                    if (ctx.Check(TokenType.LBrace))
+                        call.Initializer = ParseInitializerList(ctx, host);
                     expr = call;
                 }
                 else if (ctx.Match(TokenType.Dot))
@@ -410,6 +432,23 @@ namespace Contract.Compiler.Expressions
                     }
 
                     expr = new RangeExpression(expr, endExpr, inclusive, stepExpr, line, column);
+                }
+                else if (ctx.Check(TokenType.LBrace) && expr is not NewExpression)
+                {
+                    // Constructor-call shorthand with initializer:
+                    // Point { x = 1, y = 2 } (bare or dotted type path).
+                    var typePath = PostfixHelpers.TryGetDottedPath(expr);
+                    if (typePath == null)
+                    {
+                        looping = false;
+                    }
+                    else
+                    {
+                        var newExpr = new NewExpression(typePath, expr.Line, expr.Column);
+                        newExpr.Initializer.AddRange(ParseInitializerList(ctx, host));
+                        expr = newExpr;
+                        looping = false;
+                    }
                 }
                 else
                 {
@@ -647,20 +686,135 @@ namespace Contract.Compiler.Expressions
             }
             else
             {
-                ctx.Consume(TokenType.LParen, "Expected '(' after type name");
-                if (!ctx.Check(TokenType.RParen))
+                // `new Type { ... }` omits the empty argument list; otherwise
+                // `(args)` is required.
+                if (!ctx.Check(TokenType.LBrace))
                 {
-                    bool ctorArgLooping = true;
-                    while (ctorArgLooping)
+                    ctx.Consume(TokenType.LParen, "Expected '(' after type name");
+                    if (!ctx.Check(TokenType.RParen))
                     {
-                        newExpr.Arguments.Add(ParseExpression(ctx, host));
-                        if (!ctx.Match(TokenType.Comma)) ctorArgLooping = false;
+                        bool ctorArgLooping = true;
+                        while (ctorArgLooping)
+                        {
+                            newExpr.Arguments.Add(ParseExpression(ctx, host));
+                            if (!ctx.Match(TokenType.Comma)) ctorArgLooping = false;
+                        }
                     }
+                    ctx.Consume(TokenType.RParen, "Expected ')' after '('");
                 }
-                ctx.Consume(TokenType.RParen, "Expected ')' after '('");
             }
 
+            if (ctx.Check(TokenType.LBrace))
+                newExpr.Initializer.AddRange(ParseInitializerList(ctx, host));
+
             return newExpr;
+        }
+
+        /// <summary>
+        /// Parses a C#-style initializer list: object member assignments
+        /// (<c>name = expr</c>), indexer/dictionary entries (<c>[key] = expr</c>),
+        /// collection elements (<c>expr</c>) and multi-argument Add elements
+        /// (<c>{ arg1, arg2 }</c>). Entry separators are commas; a trailing
+        /// comma is allowed.
+        /// </summary>
+        private List<InitializerItem> ParseInitializerList(ParserContext ctx, IParserHost host)
+        {
+            var items = new List<InitializerItem>();
+            ctx.Consume(TokenType.LBrace, "Expected '{' to start initializer");
+            while (!ctx.Check(TokenType.RBrace) && !ctx.IsAtEnd())
+            {
+                int startCursor = ctx.Cursor;
+                var startTok = ctx.Current;
+
+                if (ctx.Check(TokenType.LBrace))
+                {
+                    // Multi-argument Add element: { arg1, arg2 }
+                    int l = ctx.Current.Line, c = ctx.Current.Column;
+                    ctx.Advance();
+                    var args = new List<Expression>();
+                    if (!ctx.Check(TokenType.RBrace))
+                    {
+                        bool argLooping = true;
+                        while (argLooping)
+                        {
+                            args.Add(ParseExpression(ctx, host));
+                            if (!ctx.Match(TokenType.Comma)) argLooping = false;
+                        }
+                    }
+                    ctx.Consume(TokenType.RBrace, "Expected '}' after initializer element arguments");
+                    var item = new InitializerItem(InitializerItemKind.CollectionAdd, null, l, c);
+                    item.Arguments.AddRange(args);
+                    items.Add(item);
+                }
+                else if (ctx.Check(TokenType.LBracket) && IsIndexAssignmentAhead(ctx))
+                {
+                    int l = startTok.Line, c = startTok.Column;
+                    ctx.Advance(); // '['
+                    var indices = new List<Expression>();
+                    if (!ctx.Check(TokenType.RBracket))
+                    {
+                        bool idxLooping = true;
+                        while (idxLooping)
+                        {
+                            indices.Add(ParseExpression(ctx, host));
+                            if (!ctx.Match(TokenType.Comma)) idxLooping = false;
+                        }
+                    }
+                    ctx.Consume(TokenType.RBracket, "Expected ']' after initializer index");
+                    ctx.Consume(TokenType.Assign, "Expected '=' after initializer index");
+                    var item = new InitializerItem(InitializerItemKind.IndexAssignment, null, l, c);
+                    item.Indices.AddRange(indices);
+                    item.Arguments.Add(ParseExpression(ctx, host));
+                    items.Add(item);
+                }
+                else if (ctx.Check(TokenType.Identifier) && ctx.CheckNext(TokenType.Assign))
+                {
+                    var nameTok = ctx.Current;
+                    ctx.Advance(); // identifier
+                    ctx.Advance(); // '='
+                    var item = new InitializerItem(InitializerItemKind.MemberAssignment, nameTok.Text, nameTok.Line, nameTok.Column);
+                    item.Arguments.Add(ParseExpression(ctx, host));
+                    items.Add(item);
+                }
+                else
+                {
+                    var expr = ParseExpression(ctx, host);
+                    var item = new InitializerItem(InitializerItemKind.CollectionAdd, null, expr.Line, expr.Column);
+                    item.Arguments.Add(expr);
+                    items.Add(item);
+                }
+
+                if (!ctx.Match(TokenType.Comma)) break;
+                if (ctx.Cursor == startCursor && !ctx.IsAtEnd()) ctx.Advance();
+            }
+            ctx.Consume(TokenType.RBrace, "Expected '}' after initializer");
+            return items;
+        }
+
+        /// <summary>True when the token at the cursor is a <c>[...] =</c>
+        /// indexer-assignment entry (not an array literal collection element).</summary>
+        private static bool IsIndexAssignmentAhead(ParserContext ctx)
+        {
+            int save = ctx.Cursor;
+            int depth = 0;
+            while (!ctx.IsAtEnd())
+            {
+                if (ctx.Check(TokenType.LBracket)) depth++;
+                else if (ctx.Check(TokenType.RBracket))
+                {
+                    depth--;
+                    if (depth == 0)
+                    {
+                        ctx.Advance();
+                        bool isAssign = ctx.Check(TokenType.Assign);
+                        ctx.Cursor = save;
+                        return isAssign;
+                    }
+                }
+                ctx.Advance();
+            }
+            ctx.Cursor = save;
+            return false;
         }
 
         // ── if expression ───────────────────────────────────────────────

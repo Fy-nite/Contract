@@ -1,6 +1,7 @@
 import __builtin.std;
+import ObjektRT.std.Generics;
 
-// PROPOSAL §6 — interfaces as ordinary contracts with multiple inheritance.
+// PROPOSAL A6 - interfaces as ordinary contracts with multiple inheritance.
 // No new keyword: a contract whose instance methods have no bodies is an
 // interface; deriving contracts list it after the primary base.
 
@@ -43,9 +44,9 @@ Contract Square : Colored, Named {
 Contract Gallery {
     static fn Main() {
         // Interface-typed variable: virtual dispatch picks the override.
-        let wall: List<Drawable> = List.Create();
-        List.Add(wall, new Circle(1.0));
-        List.Add(wall, new Square(2.0));
+        let wall: List<Drawable> = new List<Drawable>();
+        wall.Add(new Circle(1.0));
+        wall.Add(new Square(2.0));
 
         for (d in wall) {
             d.Draw();

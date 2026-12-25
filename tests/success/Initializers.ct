@@ -1,0 +1,94 @@
+import __builtin.std;
+import ObjektRT.std.Generics;
+import ObjektRT.std.Generics;
+
+// C#-style initializers: object/collection/indexer entries on `new T(...) { ... }`,
+// `new T { ... }`, and the constructor-call shorthand `T(...) { ... }` / `T { ... }`,
+// plus generic contracts and the Contract List<T>/Dict<K,V> collections.
+
+struct Pt {
+    x: int;
+    y: int;
+}
+
+Contract Point {
+    x: int;
+    y: int;
+
+    constructor(x: int, y: int) {
+        this.x = x;
+        this.y = y;
+    }
+}
+
+Contract Box<T> {
+    value: T;
+
+    constructor() {
+    }
+
+    constructor(v: T) {
+        this.value = v;
+    }
+
+    fn get() -> T {
+        return this.value;
+    }
+}
+
+Contract Bag {
+    private items: int[];
+
+    constructor() {
+        this.items = new int[4];
+    }
+
+    this(i: int) -> int {
+        get { return this.items[i]; }
+        set { this.items[i] = value; }
+    }
+
+    fn Get(i: int) -> int {
+        return this.items[i];
+    }
+}
+
+Contract Program {
+    static fn Main() {
+        // Struct object initializer, no parentheses ("shorthand" new).
+        var p = new Pt { x = 3, y = 4 };
+        IO.Println(p.x + p.y);                    // 7
+        var p2 = Pt { x = 10, y = 20 };
+        IO.Println(p2.x + p2.y);                  // 30
+
+        // Constructor arguments followed by an object initializer.
+        var q = new Point(1, 2) { y = 9 };
+        IO.Println(q.x * 10 + q.y);               // 19
+        var q2 = Point(3, 4) { x = 8 };
+        IO.Println(q2.x * 10 + q2.y);             // 84
+
+        // Generic contract initializers (materialized Box<int>).
+        var b1: Box<int> = new Box<int>(5) { value = 6 };
+        IO.Println(b1.get());                     // 6
+        var b2 = Box<int> { value = 7 };
+        IO.Println(b2.get());                     // 7
+
+        // Indexer initializer entry.
+        var bag = new Bag { [2] = 99 };
+        IO.Println(bag.Get(2));                   // 99
+
+        // Contract List<T>: construction + collection initializer.
+        var xs: List<int> = new List<int> { 1, 2, 3 };
+        IO.Println(xs.Count());                   // 3
+        IO.Println(xs.Get(1));                    // 2
+        var xs2: List<int> = List<int> { 4, 5, 6 };
+        IO.Println(xs2.Count());                  // 3
+        IO.Println(xs2.Get(2));                   // 6
+
+        // Contract Dict<K,V>: indexer entries and multi-arg Add entries.
+        var d: Dict<string, int> = new Dict<string, int> { ["a"] = 10, ["b"] = 20 };
+        IO.Println(d.Get("b"));                   // 20
+        var d2 = Dict<string, int> { { "x", 1 }, { "y", 2 } };
+        IO.Println(d2.Get("y"));                  // 2
+    }
+}

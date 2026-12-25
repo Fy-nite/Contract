@@ -1,31 +1,36 @@
 import __builtin.std;
 
-// PROPOSAL §7 — built on the delegate machinery that already ships.
+// PROPOSAL A7 - built on the delegate machinery that already ships.
+// Exercises the low-level native List_n higher-order helpers.
 
 Contract Pipeline {
     static fn Main() {
-        let nums: List<int> = List.Create();
-        List.Add(nums, 1);
-        List.Add(nums, 2);
-        List.Add(nums, 3);
-        List.Add(nums, 4);
+        let nums = List_n.Create();
+        List_n.Add(nums, 1);
+        List_n.Add(nums, 2);
+        List_n.Add(nums, 3);
+        List_n.Add(nums, 4);
 
-        let squares: List<int> = List.Map(nums, fun x -> x * x);
-        let evens: List<int>   = List.Filter(nums, fun x -> x % 2 == 0);
-        let sum: int           = List.Reduce(nums, fun (acc, x) -> acc + x, 0);
+        let squares = List_n.Map(nums, fun x -> x * x);
+        let evens = List_n.Filter(nums, fun x -> x % 2 == 0);
+        let sum = List_n.Reduce(nums, fun (acc, x) -> acc + x, 0);
 
-        // Map/Filter/Reduce compose with for-in (§5).
-        for (s in squares) { IO.Print(s); }      // 14916
+        // Map/Filter/Reduce compose with native list helpers.
+        for (var i: int = 0; i < List_n.Count(squares); i += 1) {
+            IO.Print(Convert.ToString(List_n.Get(squares, i)));   // 14916
+        }
         IO.Println("");
-        for (e in evens) { IO.Print(e); }       // 24
+        for (var i: int = 0; i < List_n.Count(evens); i += 1) {
+            IO.Print(Convert.ToString(List_n.Get(evens, i)));     // 24
+        }
         IO.Println("");
 
         IO.Println(sum);                       // 10
 
         // Capturing lambdas work too.
         var factor: int = 10;
-        let scaled: List<int> = List.Map(evens, fun x -> x * factor);
-        let total: int = List.Reduce(scaled, fun (acc, x) -> acc + x, 0);
+        let scaled = List_n.Map(evens, fun x -> x * factor);
+        let total = List_n.Reduce(scaled, fun (acc, x) -> acc + x, 0);
         IO.Println(total);                     // 60
     }
 }

@@ -28,7 +28,7 @@ The stdlib is organized into namespaces:
 | `ObjektRT.Stdlib.System` | `IO`, `String`, `Convert`, `Random`, `File`, `Environment`, `GC`, `Debug`, `Time` |
 | `ObjektRT.Stdlib.Math` | `Numbers` |
 | `ObjektRT.Stdlib.Threading` | `Thread` |
-| `ObjektRT.Stdlib.Generics` | `Array`, `List`, `Dict` |
+| `ObjektRT.Stdlib.Generics` | `Array`, `List_n`, `Dict_n`, `Stack_n`, `Queue_n`, `HashSet_n` |
 | `ObjektRT.Stdlib.Memory` | `PtrHost` (managed-pointer host binding) |
 
 ## Threads
@@ -173,9 +173,9 @@ Array helpers over object-backed arrays.
 | `Set(arr, index, value)` | Write element |
 | `Join(arr, separator)` | String-join an array of strings |
 
-### Generics.List
+### Generics.List_n
 
-Object-backed list.
+Low-level native list helper over object handles. The Contract-facing `List<T>` lives in `ObjektRT.std.Generics`.
 
 | Method | Description |
 |---|---|
@@ -184,9 +184,9 @@ Object-backed list.
 | `Get(list, index)` / `Set(list, index, item)` | Access |
 | `Count(list)` | Element count |
 
-### Generics.Dict
+### Generics.Dict_n
 
-Object-backed dictionary (any key/value types).
+Low-level native dictionary helper over object handles. The Contract-facing `Dict<K, V>` lives in `ObjektRT.std.Generics`.
 
 | Method | Description |
 |---|---|
@@ -195,6 +195,39 @@ Object-backed dictionary (any key/value types).
 | `ContainsKey(dict, key)` / `Remove(dict, key)` | Membership |
 | `Keys(dict)` | Array of keys |
 | `Count(dict)` | Entry count |
+
+### Generics.Stack_n
+
+Low-level native stack helper over object handles. The Contract-facing `Stack<T>` lives in `ObjektRT.std.Generics`.
+
+| Method | Description |
+|---|---|
+| `Create()` | New empty stack |
+| `Push(stack, item)` / `Pop(stack)` / `Peek(stack)` | LIFO operations |
+| `Count(stack)` / `Contains(stack, item)` / `Clear(stack)` | Inspect |
+
+### Generics.Queue_n
+
+Low-level native queue helper over object handles. The Contract-facing `Queue<T>` lives in `ObjektRT.std.Generics`.
+
+| Method | Description |
+|---|---|
+| `Create()` | New empty queue |
+| `Enqueue(queue, item)` / `Dequeue(queue)` / `Peek(queue)` | FIFO operations |
+| `Get(queue, index)` / `ToArray(queue)` | Snapshot access |
+| `Count(queue)` / `Contains(queue, item)` / `Clear(queue)` | Inspect |
+
+### Generics.HashSet_n
+
+Low-level native set helper over object handles. The Contract-facing `HashSet<T>` lives in `ObjektRT.std.Generics`.
+
+| Method | Description |
+|---|---|
+| `Create()` | New empty set |
+| `Add(set, item)` / `Remove(set, item)` | Mutate (bool result) |
+| `Contains(set, item)` / `Count(set)` | Inspect |
+| `Get(set, index)` / `ToArray(set)` | Snapshot access |
+| `Clear(set)` | Empty |
 
 ### System.Memory
 

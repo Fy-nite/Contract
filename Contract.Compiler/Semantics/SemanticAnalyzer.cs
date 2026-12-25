@@ -494,18 +494,133 @@ namespace Contract.Compiler.Semantics
                     continue;
                 }
 
-                if (field.Type is TypeDescriptor.Named fieldNamed && !fieldNamed.IsEmpty)
+                var fieldType = ResolveTypeDescriptor(field.Type);
+                if (!IsValidTypeInContext(fieldType))
                 {
-                    // Record field types as type usages (dead-code detection).
-                    _usedTypes.Add(ResolveTypeName(fieldNamed.Name));
-                }
-
-                if (!IsValidTypeInContext(field.Type))
-                {
-                    Error($"Unknown type '{field.Type}' for field '{field.Name}'", field.Line, field.Column);
+                    Error($"Unknown type '{fieldType}' for field '{field.Name}'", field.Line, field.Column);
                 }
             }
         }
+
+        /// <summary>
+        /// Resolves every type name inside a descriptor through namespaces and
+        /// imports (recursing into generic arguments, arrays, tuples and
+        /// function types), marking the resolving imports used along the way.
+        /// Returns the original descriptor when nothing changed.
+        /// </summary>
+        private TypeDescriptor ResolveTypeDescriptor(TypeDescriptor type)
+        {
+            switch (type)
+            {
+                case TypeDescriptor.Named n when !n.IsEmpty:
+                {
+                    if (IsTypeParamInScope(n.Name)) return type;
+                    string resolved = ResolveTypeName(n.Name);
+                    return resolved != n.Name ? new TypeDescriptor.Named(resolved) : type;
+                }
+                case TypeDescriptor.ArrayOf a:
+                {
+                    var elem = ResolveTypeDescriptor(a.Element);
+                    return ReferenceEquals(elem, a.Element) ? type : new TypeDescriptor.ArrayOf(elem);
+                }
+                case TypeDescriptor.GenericInstance g:
+                {
+                    string baseName = g.Name;
+                    if (!IsTypeParamInScope(baseName))
+                        baseName = ResolveTypeName(baseName);
+                    var args = g.Arguments.Select(ResolveTypeDescriptor).ToList();
+                    bool sameArgs = args.Count == g.Arguments.Count;
+                    if (sameArgs)
+                        for (int i = 0; i < args.Count; i++)
+                            if (!args[i].Equals(g.Arguments[i])) { sameArgs = false; break; }
+                    return baseName == g.Name && sameArgs
+                        ? type
+                        : new TypeDescriptor.GenericInstance(baseName, args);
+                }
+                case TypeDescriptor.Function f:
+                {
+                    var ps = f.Parameters.Select(ResolveTypeDescriptor).ToList();
+                    var ret = ResolveTypeDescriptor(f.Return);
+                    return new TypeDescriptor.Function(ps, ret);
+                }
+                case TypeDescriptor.Tuple t:
+                {
+                    var elems = t.Elements.Select(ResolveTypeDescriptor).ToList();
+                    return new TypeDescriptor.Tuple(elems);
+                }
+                default:
+                    return type;
+            }
+        }
+
+        /// <summary>
+        /// Conservative initializer compatibility check. Contract is otherwise
+        /// permissive (numeric conversions, object handles, inferred lambdas),
+        /// but an array literal/value must never be accepted for a non-array
+        /// declared type: the VM would store the CLR array handle and the first
+        /// field access on it dies with "ldfld on external handle".
+        /// </summary>
+        private void CheckInitializerAssignable(string name, TypeDescriptor declared, TypeDescriptor initializer, int line, int column)
+        {
+            if (declared.IsEmpty || initializer.IsEmpty) return;
+            if (declared is TypeDescriptor.Named dn && string.Equals(dn.Name, "object", StringComparison.OrdinalIgnoreCase)) return;
+            if (declared is TypeDescriptor.Named dnParam && IsTypeParamInScope(dnParam.Name)) return;
+            if (initializer is TypeDescriptor.Named inObj && string.Equals(inObj.Name, "object", StringComparison.OrdinalIgnoreCase)) return;
+            if (initializer is TypeDescriptor.Named inNull && string.Equals(inNull.Name, "null", StringComparison.OrdinalIgnoreCase)) return;
+
+            bool declaredArray = declared is TypeDescriptor.ArrayOf;
+            bool initArray = initializer is TypeDescriptor.ArrayOf;
+            if (declaredArray != initArray)
+            {
+                Error(
+                    $"Cannot initialize variable '{name}' of type '{declared}' with a value of type '{initializer}'",
+                    line, column);
+                return;
+            }
+
+            if (declared is TypeDescriptor.GenericInstance dg)
+            {
+                if (initializer is TypeDescriptor.GenericInstance ig)
+                {
+                    if (!string.Equals(ShortTypeName(dg.Name), ShortTypeName(ig.Name), StringComparison.OrdinalIgnoreCase))
+                    {
+                        Error(
+                            $"Cannot initialize variable '{name}' of type '{declared}' with a value of type '{initializer}'",
+                            line, column);
+                    }
+                    return;
+                }
+                if (initializer is TypeDescriptor.Named iNamed && IsScalarTypeName(iNamed.Name))
+                {
+                    Error(
+                        $"Cannot initialize variable '{name}' of type '{declared}' with a value of type '{initializer}'",
+                        line, column);
+                }
+                return;
+            }
+
+            if (declared is TypeDescriptor.Named dnScalar && IsScalarTypeName(dnScalar.Name)
+                && initializer is TypeDescriptor.GenericInstance)
+            {
+                Error(
+                    $"Cannot initialize variable '{name}' of type '{declared}' with a value of type '{initializer}'",
+                    line, column);
+            }
+        }
+
+        private static string ShortTypeName(string name)
+        {
+            int dot = name.LastIndexOf('.');
+            return dot >= 0 ? name[(dot + 1)..] : name;
+        }
+
+        private static bool IsScalarTypeName(string name)
+            => name.ToLowerInvariant() switch
+            {
+                "int" or "int32" or "long" or "int64" or "float" or "float32" or "double" or "float64"
+                    or "bool" or "string" or "byte" or "sbyte" or "short" or "ushort" or "uint" or "char" => true,
+                _ => false
+            };
 
         /// <summary>
         /// True when a type descriptor is valid in the current context: the
@@ -1574,13 +1689,12 @@ namespace Contract.Compiler.Semantics
 
             foreach (var param in ctor.Parameters)
             {
-                if (param.Type is TypeDescriptor.Named pn && !pn.IsEmpty)
-                    _usedTypes.Add(ResolveTypeName(pn.Name));
-                if (!param.Type.IsEmpty && !IsValidTypeInContext(param.Type))
+                var paramType = ResolveTypeDescriptor(param.Type);
+                if (!paramType.IsEmpty && !IsValidTypeInContext(paramType))
                 {
-                    Error($"Unknown type '{param.Type}' for parameter '{param.Name}'", param.Line, param.Column);
+                    Error($"Unknown type '{paramType}' for parameter '{param.Name}'", param.Line, param.Column);
                 }
-                DeclareVariable(param.Name, param.Type, param.Line, param.Column, trackUsage: false);
+                DeclareVariable(param.Name, paramType, param.Line, param.Column, trackUsage: false);
             }
 
             if (ctor.Body != null)
@@ -1612,13 +1726,12 @@ namespace Contract.Compiler.Semantics
 
             foreach (var param in func.Parameters)
             {
-                if (param.Type is TypeDescriptor.Named pn && !pn.IsEmpty)
-                    _usedTypes.Add(ResolveTypeName(pn.Name));
-                if (!IsValidTypeInContext(param.Type))
+                var paramType = ResolveTypeDescriptor(param.Type);
+                if (!IsValidTypeInContext(paramType))
                 {
-                    Error($"Unknown type '{param.Type}' for parameter '{param.Name}'", param.Line, param.Column);
+                    Error($"Unknown type '{paramType}' for parameter '{param.Name}'", param.Line, param.Column);
                 }
-                DeclareVariable(param.Name, param.Type, param.Line, param.Column, trackUsage: false);
+                DeclareVariable(param.Name, paramType, param.Line, param.Column, trackUsage: false);
             }
 
             // C#-style entry point: `Main()` or `Main(args: string[])`.
@@ -1643,8 +1756,7 @@ namespace Contract.Compiler.Semantics
 
             if (func.ReturnType != null)
             {
-                if (func.ReturnType is TypeDescriptor.Named rn && !rn.IsEmpty)
-                    _usedTypes.Add(ResolveTypeName(rn.Name));
+                func.ReturnType = ResolveTypeDescriptor(func.ReturnType);
                 if (!IsValidTypeInContext(func.ReturnType))
                 {
                     Error($"Unknown return type '{func.ReturnType}' for function '{func.Name}'", func.Line, func.Column);
@@ -1673,13 +1785,9 @@ namespace Contract.Compiler.Semantics
         {
             // Resolve short/dotted type names through namespaces/imports so
             // annotations like `var t: Terminal.Terminal` validate and match
-            // the emitted wire names.
-            if (type is TypeDescriptor.Named n && !n.IsEmpty)
-            {
-                string resolved = ResolveTypeName(n.Name);
-                if (resolved != n.Name)
-                    type = new TypeDescriptor.Named(resolved);
-            }
+            // the emitted wire names. Recurses into generic arguments and array
+            // element types (e.g. List<int> -> ObjektRT.std.Generics.List<int>).
+            type = ResolveTypeDescriptor(type);
 
             if (!suppressTypeValidation && !IsValidTypeInContext(type))
             {
@@ -1903,18 +2011,24 @@ namespace Contract.Compiler.Semantics
                             varDecl.Type = InferType(varDecl.Initializer) ?? TypeDescriptor.Empty;
                         }
                     }
-                    else if (varDecl.Type is TypeDescriptor.Named annType && !annType.IsEmpty)
+                    else
                     {
-                        // Resolve explicit annotations through namespaces/imports
-                        // so the AST (and thus codegen) carries the wire name.
-                        string resolved = ResolveTypeName(annType.Name);
-                        if (resolved != annType.Name)
-                            varDecl.Type = new TypeDescriptor.Named(resolved);
+                        // Resolve explicit annotations (including generic instances
+                        // and arrays) through namespaces/imports so the AST (and
+                        // thus codegen) carries the wire name and the import is
+                        // marked used.
+                        varDecl.Type = ResolveTypeDescriptor(varDecl.Type);
                     }
 
                     if (varDecl.Type.IsEmpty)
                     {
                         Error($"Variable '{varDecl.Name}' must have an explicit type (using 'var name: type').", varDecl.Line, varDecl.Column);
+                    }
+                    else if (varDecl.Initializer != null)
+                    {
+                        var initType = InferType(varDecl.Initializer);
+                        if (initType != null)
+                            CheckInitializerAssignable(varDecl.Name, varDecl.Type, initType, varDecl.Line, varDecl.Column);
                     }
 
                     // An inferred type came from a broken initializer — the
@@ -2061,7 +2175,7 @@ namespace Contract.Compiler.Semantics
         /// which parses to the same node): scopes the loop variable to the
         /// loop, resolves the iterable's element type, and records the
         /// iteration protocol for codegen. Protocols, in order: array index
-        /// loop, string characters, builtin List/Dict fast paths, then the
+        /// loop, string characters, then the
         /// .NET-foreach-style enumerator pattern — any contract with
         /// <c>GetEnumerator()</c> returning a contract with
         /// <c>MoveNext() -&gt; bool</c> and <c>Current()</c>. The prelude
@@ -2106,42 +2220,8 @@ namespace Contract.Compiler.Semantics
                     break;
 
                 case TypeDescriptor.GenericInstance g:
-                    {
-                        string shortName = g.Name.Contains('.') ? g.Name[(g.Name.LastIndexOf('.') + 1)..] : g.Name;
-                        if (shortName.Equals("List", StringComparison.OrdinalIgnoreCase)
-                            && FindContract(g.Name) == null)
-                        {
-                            stmt.Kind = IterationKind.List;
-                            if (pairForm)
-                            {
-                                Error(
-                                    "The (key, value) pair form only iterates Dict — use 'for x in list' over a List",
-                                    stmt.Line, stmt.Column);
-                            }
-                            elem = g.Arguments.Count > 0 ? g.Arguments[0] : TypeDescriptor.Empty;
-                        }
-                        else if (shortName.Equals("Dict", StringComparison.OrdinalIgnoreCase)
-                            && FindContract(g.Name) == null)
-                        {
-                            // A Dict enumerates KeyValuePair<K, V>: the single-var
-                            // form binds the pair, the pair form unpacks it.
-                            stmt.Kind = IterationKind.Dict;
-                            var keyType = g.Arguments.Count > 0 ? g.Arguments[0] : TypeDescriptor.Empty;
-                            var valType = g.Arguments.Count > 1 ? g.Arguments[1] : TypeDescriptor.Empty;
-                            stmt.ResolvedKeyType = keyType;
-                            stmt.ResolvedValueType = valType;
-                            stmt.KeyFieldContractName = "KeyValuePair";
-                            stmt.ValueFieldContractName = "KeyValuePair";
-                            elem = new TypeDescriptor.GenericInstance(
-                                "KeyValuePair",
-                                new List<TypeDescriptor> { keyType, valType });
-                        }
-                        else
-                        {
-                            elem = AnalyzeForInPattern(stmt, iterType, pairForm, PairFormError)
-                                ?? new TypeDescriptor.Named("object");
-                        }
-                    }
+                    elem = AnalyzeForInPattern(stmt, iterType, pairForm, PairFormError)
+                        ?? new TypeDescriptor.Named("object");
                     break;
 
                 default:
@@ -2152,7 +2232,6 @@ namespace Contract.Compiler.Semantics
 
             stmt.ResolvedElementType = elem ?? TypeDescriptor.Empty;
             stmt.IsArray = stmt.Kind == IterationKind.Array;
-            stmt.IsDictionary = stmt.Kind == IterationKind.Dict;
 
             DeclareVariable(stmt.Variable, stmt.ResolvedElementType, stmt.Line, stmt.Column, warnOnShadow: false);
             if (pairForm)
@@ -2197,7 +2276,7 @@ namespace Contract.Compiler.Semantics
             void Fail(string message)
             {
                 Error(
-                    $"Cannot iterate '{iterType}' — {message}. Iteration requires an array, a string, List<T>, Dict<K, V>, a range, or a contract with GetEnumerator() returning an enumerator with MoveNext() -> bool and Current()",
+                    $"Cannot iterate '{iterType}' — {message}. Iteration requires an array, a string, a range, or a contract with GetEnumerator() returning an enumerator with MoveNext() -> bool and Current()",
                     stmt.Line, stmt.Column);
             }
 
@@ -2596,6 +2675,12 @@ namespace Contract.Compiler.Semantics
                         AnalyzeExpression(arg);
 
                     ResolveCall(call);
+                    if (call.Initializer != null && call.ImplicitNew == null)
+                    {
+                        Error(
+                            "An initializer '{ ... }' may only follow a contract/struct construction (use 'new Type(...) { ... }' or the Type(...) { ... } shorthand)",
+                            call.Line, call.Column);
+                    }
 
                     // ── Arity validation for user-contract methods ─────────
                     // Module <c>ExternalMethod</c> symbols match by arity
@@ -2710,6 +2795,11 @@ namespace Contract.Compiler.Semantics
                                     CheckMemberAccess(staticOwner, mem.Property, mem.Line, mem.Column);
                                     _readFields.Add((typePath, mem.Property));
                                 }
+                                else if (FindMethodIncludingBase(staticOwner, mem.Property, instanceOnly: false) is { IsStatic: true } staticGroupUse)
+                                {
+                                    // Static method referenced as a value: Type.Method.
+                                    _usedFunctions.Add(staticGroupUse.Name);
+                                }
                             }
                         }
                     }
@@ -2726,7 +2816,15 @@ namespace Contract.Compiler.Semantics
                     {
                         AnalyzeExpression(mem.Object);
                         if (ResolveOwnerContract(mem.Object) is { } readOwner)
+                        {
                             CheckMemberAccess(readOwner, mem.Property, mem.Line, mem.Column, checkMethods: false);
+                            if (FindFieldType(readOwner.Name, mem.Property) == null
+                                && FindMethodIncludingBase(readOwner, mem.Property, instanceOnly: true) is { } instanceGroupUse)
+                            {
+                                // Instance method referenced as a value: obj.Method.
+                                _usedFunctions.Add(instanceGroupUse.Name);
+                            }
+                        }
                         RecordFieldAccess(mem, isWrite: false);
                     }
                     break;
@@ -2782,6 +2880,12 @@ namespace Contract.Compiler.Semantics
                         && !IsEnumType(id.Name))
                     {
                         Error($"Undefined variable: '{id.Name}'", id.Line, id.Column);
+                    }
+                    else if (!IsVariableDefined(id.Name) && _definedFunctions.Contains(id.Name))
+                    {
+                        // A function referenced as a value (method group) is a
+                        // use, not dead code.
+                        _usedFunctions.Add(id.Name);
                     }
                     break;
                 case LiteralExpression _:
@@ -2853,6 +2957,13 @@ namespace Contract.Compiler.Semantics
                     // type, and the emitted newobj all agree.
                     newExpr.TypeName = ResolveTypeName(newExpr.TypeName);
 
+                    if (newExpr.Size != null && newExpr.Initializer.Count > 0)
+                    {
+                        Error(
+                            "Array allocation does not take an initializer list — use an array literal ('[a, b, ...]') instead",
+                            newExpr.Line, newExpr.Column);
+                    }
+
                     // Generic instantiation: new Box<int>(5) — validate the
                     // type arguments (arity + each arg valid) and record the
                     // unbound name as a type usage.
@@ -2900,6 +3011,14 @@ namespace Contract.Compiler.Semantics
                                 $"Generic contract '{newExpr.TypeName}' requires type arguments — use 'new {newExpr.TypeName}<...>(...)'",
                                 newExpr.Line, newExpr.Column);
                         }
+                    }
+                    else if (newExpr.Size == null
+                             && _typeRegistry.IsGenericType(newExpr.TypeName)
+                             && FindContract(newExpr.TypeName) == null)
+                    {
+                        Error(
+                            $"Generic type '{newExpr.TypeName}' requires type arguments — use 'new {newExpr.TypeName}<...>(...)'",
+                            newExpr.Line, newExpr.Column);
                     }
 
                     // Native-bound contracts construct through the host module's
@@ -2962,6 +3081,14 @@ namespace Contract.Compiler.Semantics
                     // codegen emits nothing for it, corrupting the stack).
                     foreach (var arg in newExpr.Arguments)
                         AnalyzeExpression(arg);
+
+                    TypeDescriptor constructedType = newExpr.TypeArguments.Count > 0
+                        ? new TypeDescriptor.GenericInstance(
+                            newExpr.TypeName, newExpr.TypeArguments.ToList())
+                        : new TypeDescriptor.Named(newExpr.TypeName);
+
+                    if (newExpr.Size == null && newExpr.Initializer.Count > 0)
+                        AnalyzeInitializer(newExpr, constructedType);
                     break;
                 case LambdaExpression lambda:
                     // Validate annotated param types and analyze the body so
@@ -3426,6 +3553,28 @@ namespace Contract.Compiler.Semantics
         }
 
         /// <summary>
+        /// Function type of a method group member on a contract (or its base):
+        /// an instance method first, then a static one. Returns null when
+        /// <paramref name="methodName"/> isn't a method. Used for method groups
+        /// (<c>c.Bump</c>, <c>Program.Add</c>) used as delegate values.
+        /// </summary>
+        private TypeDescriptor? FindMethodGroupType(string contractName, string methodName)
+        {
+            var contract = FindContract(contractName);
+            if (contract == null) return null;
+            var method = FindMethodIncludingBase(contract, methodName, instanceOnly: true);
+            if (method == null)
+            {
+                var staticCandidate = FindMethodIncludingBase(contract, methodName, instanceOnly: false);
+                if (staticCandidate is { IsStatic: true }) method = staticCandidate;
+            }
+            if (method == null) return null;
+            return new TypeDescriptor.Function(
+                method.Parameters.Select(p => p.Type).ToList(),
+                method.ReturnType is { IsEmpty: false } ret ? ret : new TypeDescriptor.Named("int"));
+        }
+
+        /// <summary>
         /// Type of a field read where <paramref name="ownerName"/> is either a
         /// contract name (static field) or a variable of a contract type (instance
         /// field). Walks the base chain so inherited fields resolve. Returns null
@@ -3525,6 +3674,194 @@ namespace Contract.Compiler.Semantics
         }
 
         /// <summary>
+        /// Validates and symbol-links a C#-style initializer on a construction:
+        /// object member assignments, collection Add entries, indexer/dictionary
+        /// entries.
+        /// </summary>
+        private void AnalyzeInitializer(NewExpression newExpr, TypeDescriptor constructedType)
+        {
+            ContractDeclaration? contract = constructedType switch
+            {
+                TypeDescriptor.Named n => FindContract(n.Name) ?? FindContract(ResolveTypeName(n.Name)),
+                TypeDescriptor.GenericInstance g => FindContract(g.Name),
+                _ => null
+            };
+            StructDeclaration? structDecl = constructedType is TypeDescriptor.Named sn
+                ? FindStruct(sn.Name)
+                : null;
+
+            if (contract != null && (contract.ClrImportType != null || contract.NativeBindingName != null))
+            {
+                Error(
+                    $"Initializer lists on external/native-bound type '{contract.Name}' are not supported yet — assign members or call methods after construction",
+                    newExpr.Line, newExpr.Column);
+                foreach (var extItem in newExpr.Initializer)
+                    foreach (var arg in extItem.Arguments.Concat(extItem.Indices))
+                        AnalyzeExpression(arg);
+                return;
+            }
+
+            foreach (var item in newExpr.Initializer)
+            {
+                switch (item.Kind)
+                {
+                    case InitializerItemKind.MemberAssignment:
+                    {
+                        foreach (var val in item.Arguments)
+                            AnalyzeExpression(val);
+                        string name = item.MemberName ?? "";
+                        if (contract != null)
+                        {
+                            var declaring = FindFieldDeclaringContract(contract, name, staticOnly: false);
+                            if (declaring == null)
+                            {
+                                if (FindFieldDeclaringContract(contract, name, staticOnly: true) != null)
+                                {
+                                    Error(
+                                        $"Cannot assign static field '{contract.Name}.{name}' in an object initializer — only instance fields may be initialized",
+                                        item.Line, item.Column);
+                                }
+                                else
+                                {
+                                    Error(
+                                        $"Contract '{contract.Name}' has no instance field '{name}' for the object initializer",
+                                        item.Line, item.Column);
+                                }
+                            }
+                            else
+                            {
+                                CheckMemberAccess(declaring, name, item.Line, item.Column, checkMethods: false);
+                                _writtenFields.Add((declaring.Name, name));
+                            }
+                        }
+                        else if (structDecl != null)
+                        {
+                            if (structDecl.Fields.All(f => f.Name != name))
+                            {
+                                Error(
+                                    $"Struct '{structDecl.Name}' has no field '{name}' for the object initializer",
+                                    item.Line, item.Column);
+                            }
+                        }
+                        else
+                        {
+                            Error(
+                                $"Type '{constructedType}' does not support object initializer member assignments (field '{name}')",
+                                item.Line, item.Column);
+                        }
+                        break;
+                    }
+
+                    case InitializerItemKind.CollectionAdd:
+                    {
+                        foreach (var val in item.Arguments)
+                            AnalyzeExpression(val);
+                        if (contract != null)
+                        {
+                            var method = FindMethodIncludingBase(contract, "Add", instanceOnly: true, argCount: item.Arguments.Count);
+                            if (method == null)
+                            {
+                                Error(
+                                    $"Contract '{contract.Name}' has no instance method 'Add' working with {item.Arguments.Count} argument(s) for the collection initializer",
+                                    item.Line, item.Column);
+                            }
+                            else
+                            {
+                                CheckMemberAccess(contract, method.Name, item.Line, item.Column);
+                                item.Symbol = SubstituteInitializerMethod(method, contract, constructedType);
+                                _usedFunctions.Add(method.Name);
+                            }
+                        }
+                        else
+                        {
+                            Error(
+                                $"Type '{constructedType}' does not support collection initializer entries (no Add method)",
+                                item.Line, item.Column);
+                        }
+                        break;
+                    }
+
+                    case InitializerItemKind.IndexAssignment:
+                    {
+                        foreach (var idx in item.Indices)
+                            AnalyzeExpression(idx);
+                        foreach (var val in item.Arguments)
+                            AnalyzeExpression(val);
+                        if (contract != null)
+                        {
+                            var idxOwner = FindIndexerDeclaringContract(contract, out var indexer);
+                            if (idxOwner == null || indexer == null)
+                            {
+                                Error($"Contract '{contract.Name}' has no indexer for index initializer entries", item.Line, item.Column);
+                                break;
+                            }
+                            if (indexer.Parameters.Count != item.Indices.Count)
+                            {
+                                Error(
+                                    $"Indexer '{contract.Name}' requires {indexer.Parameters.Count} index argument(s), got {item.Indices.Count}",
+                                    item.Line, item.Column);
+                            }
+                            if (!IsAccessibleFrom(indexer.Access, idxOwner.Name))
+                            {
+                                Error(
+                                    $"Indexer '{idxOwner.Name}' is {AccessName(indexer.Access)} — not accessible from '{_currentContractName}'",
+                                    item.Line, item.Column);
+                            }
+                            if (!indexer.HasSetter || string.IsNullOrEmpty(indexer.SetterMethodName))
+                            {
+                                Error($"Indexer '{contract.Name}' is read-only — cannot use it in an initializer", item.Line, item.Column);
+                                break;
+                            }
+                            if (item.Arguments.Count != 1)
+                            {
+                                Error("Indexer initializer entries take exactly one value ([index] = value)", item.Line, item.Column);
+                                break;
+                            }
+                            var setter = idxOwner.Members.OfType<FunctionDeclaration>()
+                                .FirstOrDefault(f => f.Name == indexer.SetterMethodName);
+                            if (setter == null)
+                            {
+                                Error($"Indexer setter '{indexer.SetterMethodName}' was not synthesized for '{idxOwner.Name}'", item.Line, item.Column);
+                                break;
+                            }
+                            item.Symbol = SubstituteInitializerMethod(setter, contract, constructedType);
+                            _usedFunctions.Add(setter.Name);
+                        }
+                        else
+                        {
+                            Error(
+                                $"Type '{constructedType}' does not support index initializer entries (no indexer)",
+                                item.Line, item.Column);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        private ContractDeclaration? FindIndexerDeclaringContract(ContractDeclaration contract, out IndexerDeclaration? indexer)
+        {
+            for (var c = contract; c != null; c = BaseContract(c))
+            {
+                if (c.Indexers.Count > 0)
+                {
+                    indexer = c.Indexers[0];
+                    return c;
+                }
+            }
+            indexer = null;
+            return null;
+        }
+
+        private FunctionDeclaration SubstituteInitializerMethod(
+            FunctionDeclaration member, ContractDeclaration contract, TypeDescriptor constructedType)
+        {
+            if (constructedType is TypeDescriptor.GenericInstance g && contract.IsGeneric)
+                return SubstituteFunction(member, TypeParamMap(contract, g), contract);
+            return member;
+        }
+
+        /// <summary>
         /// Resolves the element type produced by indexing <paramref name="obj"/>
         /// with <paramref name="indices"/>, respecting generic substitution.
         /// Returns null when the receiver has no indexer. Reports arity and
@@ -3592,7 +3929,15 @@ namespace Contract.Compiler.Semantics
                     var found = FindVariableType(id.Name);
                     if (found != null) return found;
                     // Bare static field access (shared state on a contract).
-                    return FindStaticFieldTypeAnywhere(id.Name);
+                    var staticFieldType = FindStaticFieldTypeAnywhere(id.Name);
+                    if (staticFieldType != null) return staticFieldType;
+                    // A named function used as a value (method group) carries
+                    // its declared function type, so `var f = SomeFunc;` works.
+                    if (FindFunctionDecl(id.Name) is FunctionDeclaration fnDecl)
+                        return new TypeDescriptor.Function(
+                            fnDecl.Parameters.Select(p => p.Type).ToList(),
+                            fnDecl.ReturnType is { IsEmpty: false } ret ? ret : new TypeDescriptor.Named("int"));
+                    return null;
                 }
                 case UnaryExpression unary:
                     return InferType(unary.Operand);
@@ -3680,6 +4025,12 @@ namespace Contract.Compiler.Semantics
                     }
                     return new TypeDescriptor.Function(lambdaParams, lambdaReturn ?? new TypeDescriptor.Named("int"));
                 case CallExpression call:
+                    if (call.ImplicitNew != null)
+                        return call.ImplicitNew.TypeArguments.Count > 0
+                            ? new TypeDescriptor.GenericInstance(
+                                ResolveTypeName(call.ImplicitNew.TypeName),
+                                call.ImplicitNew.TypeArguments.ToList())
+                            : new TypeDescriptor.Named(ResolveTypeName(call.ImplicitNew.TypeName));
                     if (call.Symbol is ExternalMethod em)
                     {
                         return MapSystemTypeToLanguageType(em.ReturnType);
@@ -3718,6 +4069,16 @@ namespace Contract.Compiler.Semantics
                         if (IsEnumType(memObj.Name)) return new TypeDescriptor.Named(memObj.Name);
                         var fieldType = FindFieldType(memObj.Name, mem.Property);
                         if (fieldType != null) return fieldType;
+                        // Instance method used as a value (method group):
+                        // c.Bump / this.Bump carries its function type.
+                        var recvType = memObj.Name == "this" && _currentContractName != null
+                            ? new TypeDescriptor.Named(_currentContractName)
+                            : FindVariableType(memObj.Name)
+                              ?? (FindContract(ResolveTypeName(memObj.Name)) is { } namedRecv
+                                  ? new TypeDescriptor.Named(namedRecv.Name) : null);
+                        if (recvType is TypeDescriptor.Named recvNamed
+                            && FindMethodGroupType(recvNamed.Name, mem.Property) is { } groupType)
+                            return groupType;
                     }
                     // Chained: eval(...).listVal — infer the call's return type,
                     // then look up the field on that type.
@@ -3831,12 +4192,15 @@ namespace Contract.Compiler.Semantics
                 ContractName = fn.ContractName,
                 ReturnType = fn.ReturnType != null ? SubstituteType(fn.ReturnType, map) : null,
                 SourceFile = fn.SourceFile,
+                GenericOrigin = fn.GenericOrigin ?? fn,
             };
             if (genericContract != null)
             {
                 foreach (var tp in genericContract.TypeParameters)
                     copy.TypeArguments.Add(map.TryGetValue(tp, out var arg) ? arg : new TypeDescriptor.Named("object"));
             }
+            foreach (var tp in fn.TypeParameters)
+                copy.FunctionTypeArguments.Add(map.TryGetValue(tp, out var arg) ? arg : new TypeDescriptor.Named("object"));
             foreach (var p in fn.Parameters)
                 copy.Parameters.Add(new Parameter(p.Name, SubstituteType(p.Type, map), p.Line, p.Column));
             return copy;
@@ -3867,17 +4231,27 @@ namespace Contract.Compiler.Semantics
                 foreach (var (k, v) in seed) map[k] = v;
 
             // Explicit type args seed the function's own parameters in order.
+            var fixedTypeParams = new HashSet<string>(StringComparer.Ordinal);
             for (int i = 0; i < fn.TypeParameters.Count && i < call.TypeArguments.Count; i++)
+            {
                 map[fn.TypeParameters[i]] = call.TypeArguments[i];
+                fixedTypeParams.Add(fn.TypeParameters[i]);
+            }
 
             // Unify argument types against parameter types.
+            var functionTypeParams = new HashSet<string>(fn.TypeParameters, StringComparer.Ordinal);
             for (int i = 0; i < fn.Parameters.Count && i < call.Arguments.Count; i++)
             {
                 var paramType = fn.Parameters[i].Type;
                 var argType = InferType(call.Arguments[i]);
                 if (argType == null) continue;
-                BindFrom(paramType, argType, map);
+                BindFrom(paramType, argType, map, functionTypeParams, fixedTypeParams);
             }
+
+            // Unbound function type parameters default to object so a
+            // specialized signature never leaks a bare type-parameter name.
+            foreach (var tp in fn.TypeParameters)
+                if (!map.ContainsKey(tp)) map[tp] = new TypeDescriptor.Named("object");
 
             return map;
         }
@@ -3885,20 +4259,31 @@ namespace Contract.Compiler.Semantics
         /// <summary>Binds type parameters in <paramref name="paramType"/> from
         /// the concrete <paramref name="argType"/> (e.g. <c>T</c> ← <c>int</c>,
         /// <c>T[]</c> ← <c>int[]</c>).</summary>
-        private static void BindFrom(TypeDescriptor paramType, TypeDescriptor argType, Dictionary<string, TypeDescriptor> map)
+        private static void BindFrom(
+            TypeDescriptor paramType,
+            TypeDescriptor argType,
+            Dictionary<string, TypeDescriptor> map,
+            IReadOnlySet<string> functionTypeParams,
+            IReadOnlySet<string> fixedTypeParams)
         {
             switch (paramType)
             {
-                case TypeDescriptor.Named n when map.ContainsKey(n.Name):
+                case TypeDescriptor.Named n
+                    when functionTypeParams.Contains(n.Name) && !fixedTypeParams.Contains(n.Name):
                     map[n.Name] = argType;
                     break;
                 case TypeDescriptor.ArrayOf pa when argType is TypeDescriptor.ArrayOf aa:
-                    BindFrom(pa.Element, aa.Element, map);
+                    BindFrom(pa.Element, aa.Element, map, functionTypeParams, fixedTypeParams);
                     break;
                 case TypeDescriptor.Function pf when argType is TypeDescriptor.Function af:
                     for (int i = 0; i < pf.Parameters.Count && i < af.Parameters.Count; i++)
-                        BindFrom(pf.Parameters[i], af.Parameters[i], map);
-                    BindFrom(pf.Return, af.Return, map);
+                        BindFrom(pf.Parameters[i], af.Parameters[i], map, functionTypeParams, fixedTypeParams);
+                    BindFrom(pf.Return, af.Return, map, functionTypeParams, fixedTypeParams);
+                    break;
+                case TypeDescriptor.GenericInstance pg when argType is TypeDescriptor.GenericInstance ag
+                    && pg.Name.Equals(ag.Name, StringComparison.OrdinalIgnoreCase):
+                    for (int i = 0; i < pg.Arguments.Count && i < ag.Arguments.Count; i++)
+                        BindFrom(pg.Arguments[i], ag.Arguments[i], map, functionTypeParams, fixedTypeParams);
                     break;
             }
         }
@@ -3973,6 +4358,12 @@ namespace Contract.Compiler.Semantics
                     return ResolveFieldTypeOnDescriptor(ownerType, mem.Property);
                 }
                 case CallExpression call:
+                    if (call.ImplicitNew != null)
+                        return call.ImplicitNew.TypeArguments.Count > 0
+                            ? new TypeDescriptor.GenericInstance(
+                                ResolveTypeName(call.ImplicitNew.TypeName),
+                                call.ImplicitNew.TypeArguments.ToList())
+                            : new TypeDescriptor.Named(ResolveTypeName(call.ImplicitNew.TypeName));
                     if (call.Symbol is ExternalMethod em)
                         return MapSystemTypeToLanguageType(em.ReturnType);
                     if (call.Symbol is FunctionDeclaration fd && fd.ReturnType != null && !fd.ReturnType.IsEmpty)
@@ -4539,10 +4930,28 @@ namespace Contract.Compiler.Semantics
             }
             else if (call.Callee is IdentifierExpression ident)
             {
-                // Bare call: a defined function, a lambda, or a function-typed value.
+                // Bare call: a defined function, a lambda, a function-typed
+                // value, or implicit construction <c>TypeName(args)</c>.
                 bool isFunctionValue = ident.Name.StartsWith("__lambda_") || IsVariableDefined(ident.Name);
                 if (!_definedFunctions.Contains(ident.Name) && !isFunctionValue)
                 {
+                    var implicitContract = FindContract(ident.Name);
+                    var implicitStruct = FindStruct(ident.Name);
+                    if (implicitContract != null || implicitStruct != null)
+                    {
+                        var newExpr = new NewExpression(ident.Name, call.Line, call.Column);
+                        newExpr.Arguments.AddRange(call.Arguments);
+                        newExpr.TypeArguments.AddRange(call.TypeArguments);
+                        if (call.Initializer != null)
+                        {
+                            newExpr.Initializer.AddRange(call.Initializer);
+                            call.Initializer = null;
+                        }
+                        call.ImplicitNew = newExpr;
+                        AnalyzeExpression(newExpr);
+                        _usedTypes.Add(ident.Name);
+                        return;
+                    }
                     Error($"Undefined function: '{ident.Name}'", call.Line, call.Column);
                 }
                 else if (!isFunctionValue && IsInvalidBareInstanceCall(ident.Name))
@@ -4555,8 +4964,17 @@ namespace Contract.Compiler.Semantics
                 }
                 else if (!isFunctionValue)
                 {
-                    // Generic function: identity(42) — T inferred from the arg.
-                    var fn = FindFunctionDecl(ident.Name);
+                    // Prefer a method of the CURRENT contract (or a base) over
+                    // a same-named method elsewhere: inside List<T>, a bare
+                    // Get(0) is List.Get, not the first contract declaring
+                    // Get. Falls back to the global function lookup.
+                    FunctionDeclaration? fn = null;
+                    if (_currentContractName != null && FindContract(_currentContractName) is { } currentContract)
+                    {
+                        fn = FindMethodIncludingBase(currentContract, ident.Name,
+                            instanceOnly: _currentIsInstance, argCount: call.Arguments.Count);
+                    }
+                    fn ??= FindFunctionDecl(ident.Name);
                     if (fn != null)
                         call.Symbol = ResolveGenericTarget(fn, call);
                     _usedFunctions.Add(ident.Name);

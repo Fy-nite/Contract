@@ -16,6 +16,13 @@ namespace Contract.Cli
         private static readonly Regex ExpectedErrorRegex = new(
             @"//\s*EXPECT-ERROR:\s*(\d+):(\d+)", RegexOptions.Compiled);
 
+        /// <summary>Marks a success test as compile-only (no runtime pass).</summary>
+        private static readonly Regex SkipRunRegex = new(
+            @"//\s*SKIP-RUN", RegexOptions.Compiled);
+
+        /// <summary>Per-program runtime budget for the execution pass.</summary>
+        private static readonly TimeSpan RunTimeout = TimeSpan.FromSeconds(15);
+
         public static void RunTests()
         {
             Console.WriteLine("\u001b[1;34mRunning Compiler Test Suite...\u001b[0m\n");
@@ -129,6 +136,7 @@ namespace Contract.Cli
         {
             DiagnosticBag diagnostics = new();
             string? source = null;
+            string? irText = null;
 
             try
             {
@@ -137,6 +145,7 @@ namespace Contract.Cli
                 var result = Contract.Compiler.ProjectCompiler.CompileFile(path,
                     new Contract.Compiler.ProjectCompileOptions { GenerateCode = true });
                 diagnostics = result.Diagnostics;
+                irText = result.IrText;
                 source = File.ReadAllText(path);
             }
             catch (Exception ex)
@@ -149,9 +158,22 @@ namespace Contract.Cli
 
             bool failed = diagnostics.HasErrors;
             bool success = (shouldPass && !failed) || (!shouldPass && failed);
+            string? runFailure = null;
+            bool compileOnly = source != null && SkipRunRegex.IsMatch(source);
+
+            // Success tests also run: a program that compiles but crashes at
+            // runtime is not a success. `// SKIP-RUN` opts out (blocking
+            // stdin, library-only files, deliberate compile-only cases).
+            if (success && shouldPass && !compileOnly && irText != null)
+            {
+                runFailure = TryRunProgram(irText);
+                if (runFailure != null) success = false;
+            }
 
             string status = success ? "\u001b[32m[PASS]\u001b[0m" : "\u001b[31m[FAIL]\u001b[0m";
-            string type = shouldPass ? "(Expect Success)" : "(Expect Failure)";
+            string type = shouldPass
+                ? (compileOnly ? "(Expect Success, compile only)" : "(Expect Success)")
+                : "(Expect Failure)";
             
             Console.WriteLine($"{status} {path} {type}");
             
@@ -166,9 +188,61 @@ namespace Contract.Cli
                 {
                     Console.WriteLine("\u001b[33mExpected errors but none were found.\u001b[0m");
                 }
+                else if (runFailure != null)
+                {
+                    Console.WriteLine($"\u001b[33m{runFailure}\u001b[0m");
+                }
             }
 
             return success;
+        }
+
+        /// <summary>
+        /// Executes a compiled success test in-process, capturing its output.
+        /// Returns null on success, or a failure description (runtime error or
+        /// timeout) with the captured output attached.
+        /// </summary>
+        private static string? TryRunProgram(string irText)
+        {
+            var previousOut = Console.Out;
+            var captured = new StringWriter();
+            string? failure = null;
+            Console.SetOut(captured);
+            try
+            {
+                var task = Task.Run(() =>
+                {
+                    var rt = new Contract.Runtime.ContractRuntime();
+                    var module = rt.LoadTextModule(irText);
+                    rt.RunModule(module);
+                });
+                try { task.Wait(RunTimeout); } catch { /* inspected below */ }
+
+                if (!task.IsCompleted)
+                    failure = $"runtime timed out after {RunTimeout.TotalSeconds:0}s (infinite loop?)";
+                else if (task.IsFaulted)
+                    failure = $"runtime error: {task.Exception?.GetBaseException().Message}";
+            }
+            catch (Exception ex)
+            {
+                failure = $"runtime error: {ex.Message}";
+            }
+            finally
+            {
+                Console.SetOut(previousOut);
+            }
+
+            if (failure != null)
+            {
+                var output = captured.ToString();
+                if (output.Length > 0)
+                {
+                    var indented = string.Join("\n", output.Split('\n')
+                        .Select(l => l.Length > 0 ? "    " + l : l));
+                    failure += "\n  program output:\n" + indented.TrimEnd();
+                }
+            }
+            return failure;
         }
     }
 }

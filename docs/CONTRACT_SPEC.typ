@@ -367,16 +367,17 @@ List<int>             List<string>
 Dict<string, int>     Dict<string, string[]>
 ```
 
-The generic *collections* `List<T>` and `Dict<K, V>` are built into the
-standard library. They are #strong[type-erased]: at runtime the value is an
-`object` handle into the shared heap (the same object-backed `List`/`Dict`
-classes from the stdlib), and the element types exist only for compile-time
-checking and signatures.
+The generic *collections* `List<T>`, `Dict<K, V>`, `Stack<T>`, `Queue<T>`,
+and `HashSet<T>` are Contract collections in `ObjektRT.std.Generics`. Import
+that namespace to use them. Under them, the low-level native helpers are
+`List_n`, `Dict_n`, `Stack_n`, `Queue_n`, and `HashSet_n`.
 
 ```text
-var nums: List<int> = List.Create();
-List.Add(nums, 10);
-var count: int = List.Count(nums);   // int
+import ObjektRT.std.Generics;
+
+var nums: List<int> = new List<int>();
+nums.Add(10);
+var count: int = nums.Count();   // int
 
 fn sum(xs: List<int>) -> int { ... }
 ```
@@ -434,8 +435,12 @@ first<int>(xs);        // T explicit
 ```
 
 Type parameters are inferred from call-site arguments when possible. Each
-generic instantiation is materialised as a separate class at runtime with its
-own static state. Multiple type parameters use commas:
+generic contract instantiation is materialised as a separate class at runtime
+with its own static state; generic functions (including generic methods such
+as `List<T>.Map<R>`) are monomorphized per concrete type-argument tuple, so
+type parameters are concrete inside each specialized body (a `Map<R>` that
+returns `List<R>` constructs a real `List<int>` / `List<string>`). Multiple
+type parameters use commas:
 
 ```text
 Contract Pair<T, U> {
@@ -1051,7 +1056,7 @@ A `var` or `let` declaration may destructure a tuple into individual bindings:
 
 ```text
 var (q, r) = divmod(17, 5);
-let (ok, value) = Dict.TryGetValue(dict, "name");
+let (ok, value) = Dict_n.TryGetValue(dict, "name");
 ```
 
 Each name binds to the corresponding element of the tuple (zero-indexed). The
@@ -1708,25 +1713,37 @@ Random.NextInt(max: int) -> int    // [0, max)
 Random.NextFloat() -> float        // [0, 1)
 ```
 
-== `List`, `Dict`, `Array`
+== `List_n`, `Dict_n`, `Array`
 
 <collections>
 
-These operate on `object` handles created and consumed by the module. In
-Contract source they are usually used through their generic forms
-(`List<int>`, `Dict<string, int>` — see @generics), which are type-erased to
-these same object handles:
+The language-facing `List<T>`, `Dict<K, V>`, `Stack<T>`, `Queue<T>`, and
+`HashSet<T>` are Contract collections from `ObjektRT.std.Generics`. Under
+them, `List_n`, `Dict_n`, `Stack_n`, `Queue_n`, and `HashSet_n` are the
+low-level native helpers over opaque `object` handles created and consumed by
+the module:
 
 ```text
-List.Create() -> object
-List.Add(list, item)  List.Get(list, index) -> object
-List.Set(list, index, item)  List.Count(list) -> int
-List.RemoveAt(list, index)
+List_n.Create() -> object
+List_n.Add(list, item)  List_n.Get(list, index) -> object
+List_n.Set(list, index, item)  List_n.Count(list) -> int
+List_n.RemoveAt(list, index)
 
-Dict.Create() -> object
-Dict.Set(dict, key, value)  Dict.Get(dict, key) -> object
-Dict.ContainsKey(dict, key) -> bool  Dict.Remove(dict, key) -> bool
-Dict.Keys(dict) -> object   Dict.Count(dict) -> int
+Dict_n.Create() -> object
+Dict_n.Set(dict, key, value)  Dict_n.Get(dict, key) -> object
+Dict_n.ContainsKey(dict, key) -> bool  Dict_n.Remove(dict, key) -> bool
+Dict_n.Keys(dict) -> object[]  Dict_n.Values(dict) -> object[]
+Dict_n.Count(dict) -> int
+
+Stack_n.Create() -> object
+Stack_n.Push(stack, item)  Stack_n.Pop(stack) -> object
+Stack_n.Peek(stack) -> object  Stack_n.Count(stack) -> int
+Queue_n.Create() -> object
+Queue_n.Enqueue(queue, item)  Queue_n.Dequeue(queue) -> object
+Queue_n.Peek(queue) -> object  Queue_n.Get(queue, index) -> object
+HashSet_n.Create() -> object
+HashSet_n.Add(set, item) -> bool  HashSet_n.Remove(set, item) -> bool
+HashSet_n.Contains(set, item) -> bool  HashSet_n.ToArray(set) -> object[]
 
 Array.Length(arr) -> int    Array.Get(arr, index) -> object
 Array.Set(arr, index, value)

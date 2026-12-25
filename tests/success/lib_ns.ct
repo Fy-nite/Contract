@@ -3,6 +3,8 @@
 
 namespace com.lib;
 
+// SKIP-RUN: library file, no entry point
+
 enum Direction {
     North, East, South, West
 }

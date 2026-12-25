@@ -1,0 +1,58 @@
+import __builtin.std;
+
+Contract Counter {
+    n: int;
+
+    constructor() {
+        this.n = 0;
+    }
+
+    fn Bump(step: int) -> int {
+        this.n += step;
+        return this.n;
+    }
+
+    fn MakeBumper() -> (int) -> int {
+        return this.Bump;
+    }
+}
+
+Contract Program {
+    static fn Add(a: int, b: int) -> int {
+        return a + b;
+    }
+
+    static fn Apply(f: (int, int) -> int, a: int, b: int) -> int {
+        return f(a, b);
+    }
+
+    static fn Main() {
+        // A named function used as a value becomes a delegate.
+        var f = Add;
+        IO.Println(f(2, 3));              // 5
+
+        // Passed directly where a delegate is expected.
+        IO.Println(Apply(Add, 4, 5));     // 9
+
+        // Explicit function-type annotation.
+        var typed: (int, int) -> int = Add;
+        IO.Println(typed(2, 3));          // 5
+
+        // Lambdas keep working alongside.
+        IO.Println(Apply(fun (a, b) -> a * b, 4, 5)); // 20
+
+        // Instance method group: the receiver is carried as the closure.
+        var c = new Counter();
+        var bump = c.Bump;
+        IO.Println(bump(2));             // 2
+        IO.Println(bump(3));             // 5
+
+        // Instance method group returned from a method.
+        var g = c.MakeBumper();
+        IO.Println(g(10));               // 15
+
+        // Static method group.
+        var h = Program.Add;
+        IO.Println(h(1, 2));             // 3
+    }
+}

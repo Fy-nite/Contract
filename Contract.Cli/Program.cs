@@ -513,7 +513,7 @@ namespace Contract.Cli
         /// the bundle-time counterpart of <c>ContractRuntime.RegisterDefaultBindings()</c>.</summary>
         static readonly System.Collections.Generic.HashSet<string> StdlibModuleNames = new(StringComparer.Ordinal)
         {
-            "IO", "String", "Math", "Convert", "Random", "List", "Dict", "Array",
+            "IO", "String", "Math", "Convert", "Random", "List_n", "Dict_n", "Array",
             "File", "Environment", "GC", "Debug", "Time", "Thread", "Reflect", "Compile",
         };
 

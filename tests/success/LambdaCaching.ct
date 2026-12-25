@@ -23,14 +23,14 @@ Contract Widget {
         var total: int = 0;
         var i: int = 0;
         while (i < 100) {
-            let nums: List<int> = List.Create();
-            List.Add(nums, 1);
-            List.Add(nums, 2);
-            List.Add(nums, 3);
+            let nums = List_n.Create();
+            List_n.Add(nums, 1);
+            List_n.Add(nums, 2);
+            List_n.Add(nums, 3);
             // Non-capturing lambda evaluated on every iteration: one cached
             // delegate instance serves all 100 calls.
-            let doubled: List<int> = List.Map(nums, fun x -> x * 2);
-            total += List.Reduce(doubled, fun (acc, x) -> acc + x, 0);
+            let doubled = List_n.Map(nums, fun x -> x * 2);
+            total += List_n.Reduce(doubled, fun (acc, x) -> acc + x, 0);
             i += 1;
         }
         IO.Println(total);                     // 1200

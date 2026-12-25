@@ -83,12 +83,33 @@ public static class CoiSupport
 
         using var archive = ZipFile.Open(outputPath, ZipArchiveMode.Create);
 
-        var namespaces = namespaceMap
-            ?.Where(kv => !string.IsNullOrEmpty(kv.Key) && kv.Value is { Count: > 0 })
-            .ToDictionary(
-                kv => kv.Key,
-                kv => kv.Value.Select(v => $"{LibDir}/{Path.GetFileName(v)}").ToList(),
-                StringComparer.OrdinalIgnoreCase);
+        var namespaces = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        if (namespaceMap != null)
+        {
+            foreach (var kv in namespaceMap)
+            {
+                if (string.IsNullOrEmpty(kv.Key) || kv.Value is not { Count: > 0 }) continue;
+                namespaces[kv.Key] = kv.Value
+                    .Select(v => $"{LibDir}/{Path.GetFileName(v)}")
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+            }
+        }
+        // Enrich the manifest with every namespace actually declared inside
+        // each module, regardless of which project namespace was passed in.
+        foreach (var m in modules)
+        {
+            string moduleName = Path.GetFileName(m);
+            foreach (string ns in CoiResolver.GetModuleNamespaces(m))
+            {
+                if (!namespaces.TryGetValue(ns, out var list))
+                    namespaces[ns] = list = new List<string>();
+                string entry = $"{LibDir}/{moduleName}";
+                if (!list.Contains(entry, StringComparer.OrdinalIgnoreCase))
+                    list.Add(entry);
+            }
+        }
+        var manifestNamespaces = namespaces.Count > 0 ? namespaces : null;
 
         var manifest = new CoiManifest
         {
@@ -96,7 +117,7 @@ public static class CoiSupport
             Version = version,
             Type = "lib",
             Modules = modules.Select(m => $"{LibDir}/{Path.GetFileName(m)}").ToList(),
-            Namespaces = namespaces,
+            Namespaces = manifestNamespaces,
             Bindings = bindings.Select(b => $"{BindingsDir}/{Path.GetFileName(b)}").ToList(),
         };
 

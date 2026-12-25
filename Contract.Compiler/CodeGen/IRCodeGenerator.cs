@@ -82,13 +82,35 @@ public class IRCodeGenerator
     private readonly Dictionary<string, string> _shadowBindings = new(StringComparer.OrdinalIgnoreCase);
     // In-scope generic type parameters for the contract/function being generated.
     // Contract params map to their literal name (the VM substitutes during
-    // materialization); function params erase to object.
+    // materialization); function params are substituted from the active
+    // monomorphization map (erasure copies map them to object).
     private HashSet<string> _currentTypeParams = new();
-    // Function-level type parameters (fn identity<T>) — these ERASE to object
-    // (a function is a single runtime entity).
-    private HashSet<string> _currentFnTypeParams = new();
-    // Contract name (short + full) → its type parameters, for call-site erasure.
+    // Function-level type parameter substitution for the function currently
+    // being generated: concrete args for a monomorphized specialization, or
+    // object for the unspecialized definition copy.
+    private Dictionary<string, TypeDescriptor> _currentFnTypeParams = new(StringComparer.Ordinal);
+    // Contract name (short + full) -> its type parameters, for call-site erasure.
     private readonly Dictionary<string, HashSet<string>> _contractTypeParams = new(StringComparer.OrdinalIgnoreCase);
+    // Class builders already emitted so specialization bodies can be appended
+    // after the main pass. Keyed by declaring wire type name.
+    private readonly Dictionary<string, ClassBuilder> _classBuilders = new(StringComparer.Ordinal);
+    private readonly Dictionary<(FunctionDeclaration Origin, string ArgsKey), PendingSpecialization> _specializationsByKey = new();
+    private readonly List<PendingSpecialization> _pendingSpecializations = new();
+    private int _nextPendingSpecialization;
+    // Lambdas created while generating a specialization inherit its function
+    // type-parameter mapping when they are emitted in the Global class later.
+    private readonly Dictionary<FunctionDeclaration, Dictionary<string, TypeDescriptor>> _lambdaFnTypeMaps = new();
+
+    /// <summary>A concrete specialization of a generic function queued by a call site.</summary>
+    private sealed class PendingSpecialization
+    {
+        public required FunctionDeclaration Origin { get; init; }
+        public required List<TypeDescriptor> TypeArgs { get; init; }
+        public required string DeclaringClass { get; init; }
+        public required string MangledName { get; init; }
+        public required bool ClassIsGeneric { get; init; }
+        public required Dictionary<string, TypeDescriptor> TypeParamMap { get; init; }
+    }
 
     private const string DelegateClassName = "Delegate";
     private const string DelegateTargetField = "target";
@@ -160,6 +182,12 @@ public class IRCodeGenerator
         _program = program;
         _sourceLinesByFile.Clear();
         _builder = new IRBuilder(program.Contracts.Count > 0 ? program.Contracts[0].Name : "Program");
+        _classBuilders.Clear();
+        _specializationsByKey.Clear();
+        _pendingSpecializations.Clear();
+        _lambdaFnTypeMaps.Clear();
+        _nextPendingSpecialization = 0;
+        _delegateClassEmitted = false;
 
         // Index every declared type by its fully-qualified wire name for
         // short-name → qualified resolution (namespaces).
@@ -304,6 +332,7 @@ public class IRCodeGenerator
             // (com.example.Foo), matching structs/enums — the VM keys types,
             // fields, and methods by these exact names.
             var classBuilder = _builder.Class(cls.FullName);
+            _classBuilders[cls.FullName] = classBuilder;
 
             // Type-level attributes; attribute types are additionally marked
             // with the built-in @Attribute annotation so the runtime/host can
@@ -437,26 +466,49 @@ public class IRCodeGenerator
                     !c.IsExternal && (c.FullName == target || c.Name == target));
                 if (hostedByContract) continue;
                 var extClass = _builder.Class(target);
+                _classBuilders[target] = extClass;
                 foreach (var extFunc in ext.Methods)
                     GenerateFunction(extClass, extFunc, target);
                 extClass.EndClass();
             }
         }
 
-        if (program.Functions.Count > 0)
+        // Emit top-level functions, lambdas synthesized while generating any
+        // function, and monomorphized specializations. New work can appear in
+        // either queue while draining (a specialization can contain lambdas or
+        // call another generic function), so loop until both are empty.
+        ClassBuilder? globalClass = null;
+        int nextProgramFunction = 0;
+        while (true)
         {
-            var globalClass = _builder.Class("Global");
-            // Index loop, not foreach: generating a function synthesizes its
-            // lambdas and appends them to program.Functions (GenerateLambda),
-            // so nested lambdas (a lambda inside a lambda, e.g. inside a
-            // Host.Run callback) grow the list while we walk it.
-            for (int i = 0; i < program.Functions.Count; i++)
-                GenerateFunction(globalClass, program.Functions[i], "Global");
-            globalClass.EndClass();
+            bool progress = false;
+            while (nextProgramFunction < program.Functions.Count)
+            {
+                if (globalClass == null)
+                {
+                    globalClass = _builder.Class("Global");
+                    _classBuilders["Global"] = globalClass;
+                }
+                var fn = program.Functions[nextProgramFunction++];
+                _lambdaFnTypeMaps.TryGetValue(fn, out var lambdaMap);
+                GenerateFunction(globalClass, fn, "Global", fnTypeMap: lambdaMap);
+                progress = true;
+            }
+            while (_nextPendingSpecialization < _pendingSpecializations.Count)
+            {
+                var spec = _pendingSpecializations[_nextPendingSpecialization++];
+                if (!_classBuilders.TryGetValue(spec.DeclaringClass, out var classBuilder))
+                    continue;
+                GenerateFunction(classBuilder, spec.Origin, spec.DeclaringClass,
+                    spec.ClassIsGeneric, spec.MangledName, spec.TypeParamMap);
+                progress = true;
+            }
+            if (!progress) break;
         }
+        globalClass?.EndClass();
     }
 
-    private void GenerateFunction(ClassBuilder cb, FunctionDeclaration func, string classWireName, bool classIsGeneric = false)
+    private void GenerateFunction(ClassBuilder cb, FunctionDeclaration func, string classWireName, bool classIsGeneric = false, string? methodNameOverride = null, Dictionary<string, TypeDescriptor>? fnTypeMap = null)
     {
         _lastIsReturn = false;
         var savedClassBuilder = _currentClassBuilder;
@@ -471,26 +523,33 @@ public class IRCodeGenerator
         _functionTypedParams = new();
         _functionTypedLocals = new();
         _declaredLocals.Clear();
-        // Function type params erase to object; the enclosing contract's params
-        // stay literal (the VM substitutes them during materialization).
+        // Function type params are substituted from the active specialization
+        // map; the unspecialized definition copy maps them to object (legacy
+        // erasure, kept only for metadata / fallback calls). The enclosing
+        // contract's params stay literal (the VM substitutes them during
+        // materialization).
         var savedFnTypeParams = _currentFnTypeParams;
         var savedTypeParams = _currentTypeParams;
-        _currentFnTypeParams = new HashSet<string>(func.TypeParameters);
+        _currentFnTypeParams = fnTypeMap != null
+            ? new Dictionary<string, TypeDescriptor>(fnTypeMap, StringComparer.Ordinal)
+            : BuildErasureTypeParamMap(func.TypeParameters);
         if (func.ContractName != null && _contractTypeParams.TryGetValue(func.ContractName, out var contractParams))
             _currentTypeParams = new HashSet<string>(contractParams);
         else
             _currentTypeParams = new HashSet<string>();
         foreach (var p in func.Parameters)
         {
-            if (p.Type is TypeDescriptor.Function fnType)
+            var resolvedParamType = ApplyFnTypeMap(p.Type);
+            if (resolvedParamType is TypeDescriptor.Function fnType)
                 _functionTypedParams[p.Name] = fnType;
-            else if (p.Type is TypeDescriptor.GenericInstance g && TryGetDelegateFunctionType(g, out var gf))
+            else if (resolvedParamType is TypeDescriptor.GenericInstance g && TryGetDelegateFunctionType(g, out var gf))
                 _functionTypedParams[p.Name] = gf;
         }
 
         // Lambda methods carry capture context; every function gets a fresh
         // variable-type scope (params + any captures registered below).
         var savedVariableTypes = _variableTypes;
+        _lambdaVariableMap = new();
         var savedClosureClass = _closureClass;
         var savedClosureArg = _closureArgIndex;
         var savedCaptureNames = _captureNames;
@@ -544,7 +603,20 @@ public class IRCodeGenerator
         var returnType = func.ReturnType != null
             ? MapType(func.ReturnType)
             : func.Name == "Main" ? TypeRef.Void : TypeRef.Int32;
-        var mb = cb.Method(func.Name, returnType);
+        var mb = cb.Method(methodNameOverride ?? func.Name, returnType);
+
+        if (methodNameOverride != null)
+        {
+            // Synthetic per-instantiation copy: annotated so compiled-module
+            // consumers can ignore it when reconstructing declarations.
+            mb.Attribute("__Monomorphized");
+        }
+        else if (func.IsGeneric)
+        {
+            // Preserve function-level type parameter names in compiled metadata
+            // so a consumer can still resolve generic calls against the module.
+            mb.Attribute("__TypeParameters", func.TypeParameters.ToArray());
+        }
 
         foreach (var attr in func.Attributes)
         {
@@ -567,24 +639,29 @@ public class IRCodeGenerator
         _currentContractName = func.ContractName;
         var paramMap = new Dictionary<string, int>();
         int paramOffset = 0;
-        if (func.IsInstance)
+        // Extension methods are receiver-aware like instance methods: the
+        // call site pushes the receiver first, so it is param 0 named `this`.
+        if (func.IsInstance || func.IsExtension)
         {
             mb.Parameter("this", new TypeRef("object"));
             paramMap["this"] = 0;
-            _variableTypes["this"] = new TypeDescriptor.Named("object");
+            _variableTypes["this"] = func.IsExtension && func.ExtensionTargetType != null
+                ? new TypeDescriptor.Named(ResolveTypeName(func.ExtensionTargetType))
+                : new TypeDescriptor.Named("object");
             paramOffset = 1;
         }
         for (int i = 0; i < func.Parameters.Count; i++)
         {
             var p = func.Parameters[i];
-            mb.Parameter(p.Name, MapType(p.Type));
+            var resolvedParamType = ApplyFnTypeMap(p.Type);
+            mb.Parameter(p.Name, MapType(resolvedParamType));
             paramMap[p.Name] = i + paramOffset;
-            _variableTypes[p.Name] = p.Type;
+            _variableTypes[p.Name] = resolvedParamType;
             EmitParameterAttributes(mb, i + paramOffset, p);
         }
 
         var savedThisIndex = _thisArgIndex;
-        _thisArgIndex = func.IsInstance ? 0 : (int?)null;
+        _thisArgIndex = func.IsInstance || func.IsExtension ? 0 : (int?)null;
 
         var savedReturnType = _currentMethodReturnType;
         _currentMethodReturnType = returnType;
@@ -601,7 +678,7 @@ public class IRCodeGenerator
             CollectHoistInfo(func.Body, locals, lambdas);
             var visible = new Dictionary<string, TypeDescriptor>(_variableTypes);
             foreach (var (n, t) in locals)
-                if (!visible.ContainsKey(n)) visible[n] = t;
+                if (!visible.ContainsKey(n)) visible[n] = ApplyFnTypeMap(t);
             _precomputedCaptures.Clear();
             foreach (var l in lambdas)
             {
@@ -859,6 +936,7 @@ public class IRCodeGenerator
             return ResolveTypeName(_currentContractName);
         if (_variableTypes.TryGetValue(name, out var t))
         {
+            t = ApplyFnTypeMap(t);
             if (t is TypeDescriptor.Named n && !n.IsEmpty)
                 return ResolveTypeName(n.Name);
             // b: Box<int> — the field's declaring type is the materialized name.
@@ -889,8 +967,14 @@ public class IRCodeGenerator
             case CallExpression call:
                 // e.g. eval(...).atomVal or list.Get(i).atomVal — the call's
                 // return type determines the field's declaring type.
-                if (call.Symbol is FunctionDeclaration fd && fd.ReturnType is TypeDescriptor.Named ret && !ret.IsEmpty)
-                    return ResolveTypeName(ret.Name);
+                if (call.Symbol is FunctionDeclaration fd && fd.ReturnType != null)
+                {
+                    var ret = ApplyFnTypeMap(fd.ReturnType);
+                    if (ret is TypeDescriptor.Named retNamed && !retNamed.IsEmpty)
+                        return ResolveTypeName(retNamed.Name);
+                    if (ret is TypeDescriptor.GenericInstance retGen && IsUserGenericContract(retGen.Name))
+                        return MaterializedContractName(retGen);
+                }
                 if (call.Symbol is ExternalMethod em)
                 {
                     var retType = em.ReturnType;
@@ -928,7 +1012,9 @@ public class IRCodeGenerator
                 return fieldType != null && fieldType.Name.EndsWith("[]", StringComparison.Ordinal);
             }
             case CallExpression call:
-                if (call.Symbol is FunctionDeclaration arrFn && arrFn.ReturnType is TypeDescriptor.ArrayOf)
+                if (call.Symbol is FunctionDeclaration arrFn
+                    && arrFn.ReturnType != null
+                    && ApplyFnTypeMap(arrFn.ReturnType) is TypeDescriptor.ArrayOf)
                     return true;
                 if (call.Symbol is ExternalMethod arrEm && arrEm.ReturnType.IsArray)
                     return true;
@@ -975,11 +1061,12 @@ public class IRCodeGenerator
         switch (target)
         {
             case IdentifierExpression id:
-                if (_variableTypes.TryGetValue(id.Name, out var vt)) return vt;
+                if (_variableTypes.TryGetValue(id.Name, out var vt)) return ApplyFnTypeMap(vt);
                 return null;
             case CallExpression call:
                 // getList()[i] — resolve from the callee's return type.
-                if (call.Symbol is FunctionDeclaration cfd) return cfd.ReturnType;
+                if (call.Symbol is FunctionDeclaration cfd && cfd.ReturnType != null)
+                    return ApplyFnTypeMap(cfd.ReturnType);
                 return null;
             case MemberExpression mem:
             {
@@ -991,13 +1078,13 @@ public class IRCodeGenerator
                     var declaring = FindFieldDeclaringContract(contract, mem.Property, staticOnly: false)
                         ?? FindFieldDeclaringContract(contract, mem.Property, staticOnly: true);
                     var f = declaring?.Fields.FirstOrDefault(x => x.Name == mem.Property);
-                    if (f != null) return f.Type;
+                    if (f != null) return ApplyFnTypeMap(f.Type);
                 }
                 var structDecl = FindStruct(owner);
                 if (structDecl != null)
                 {
                     var f = structDecl.Fields.FirstOrDefault(x => x.Name == mem.Property);
-                    if (f != null) return f.Type;
+                    if (f != null) return ApplyFnTypeMap(f.Type);
                 }
                 return null;
             }
@@ -1181,6 +1268,66 @@ public class IRCodeGenerator
             if (t.Length > 0) args.Add(TypeDescriptor.Parse(t));
         }
         return true;
+    }
+
+    /// <summary>Erasure map for an unspecialized generic definition: every
+    /// function type parameter maps to <c>object</c> (the old behavior, kept
+    /// for metadata copies and non-specializable external origins).</summary>
+    private static Dictionary<string, TypeDescriptor> BuildErasureTypeParamMap(IEnumerable<string> typeParameters)
+    {
+        var map = new Dictionary<string, TypeDescriptor>(StringComparer.Ordinal);
+        foreach (var tp in typeParameters)
+            map[tp] = new TypeDescriptor.Named("object");
+        return map;
+    }
+
+    /// <summary>Applies the active function type-parameter map recursively.</summary>
+    private TypeDescriptor ApplyFnTypeMap(TypeDescriptor type)
+    {
+        if (_currentFnTypeParams.Count == 0) return type;
+        return ApplyFnTypeMap(type, _currentFnTypeParams,
+            new HashSet<string>(StringComparer.Ordinal));
+    }
+
+    private static TypeDescriptor ApplyFnTypeMap(
+        TypeDescriptor type,
+        IReadOnlyDictionary<string, TypeDescriptor> map,
+        HashSet<string> active)
+    {
+        switch (type)
+        {
+            case TypeDescriptor.Named n:
+                if (!map.TryGetValue(n.Name, out var mapped)) return type;
+                if (mapped is TypeDescriptor.Named same
+                    && string.Equals(same.Name, n.Name, StringComparison.Ordinal))
+                    return type;
+                if (!active.Add(n.Name)) return mapped;
+                try { return ApplyFnTypeMap(mapped, map, active); }
+                finally { active.Remove(n.Name); }
+            case TypeDescriptor.ArrayOf a:
+            {
+                var elem = ApplyFnTypeMap(a.Element, map, active);
+                return ReferenceEquals(elem, a.Element) ? type : new TypeDescriptor.ArrayOf(elem);
+            }
+            case TypeDescriptor.Function f:
+            {
+                var ps = f.Parameters.Select(p => ApplyFnTypeMap(p, map, active)).ToList();
+                var ret = ApplyFnTypeMap(f.Return, map, active);
+                return new TypeDescriptor.Function(ps, ret);
+            }
+            case TypeDescriptor.GenericInstance g:
+            {
+                var args = g.Arguments.Select(a => ApplyFnTypeMap(a, map, active)).ToList();
+                return new TypeDescriptor.GenericInstance(g.Name, args);
+            }
+            case TypeDescriptor.Tuple t:
+            {
+                var elems = t.Elements.Select(e => ApplyFnTypeMap(e, map, active)).ToList();
+                return new TypeDescriptor.Tuple(elems);
+            }
+            default:
+                return type;
+        }
     }
 
     /// <summary>Substitutes type parameters in a descriptor using <paramref name="map"/>.</summary>
@@ -1508,6 +1655,7 @@ public class IRCodeGenerator
 
         _program!.Functions.Add(func);
         _lambdaInfos[info.Name] = info;
+        _lambdaFnTypeMaps[func] = new Dictionary<string, TypeDescriptor>(_currentFnTypeParams, StringComparer.Ordinal);
         return info;
     }
 
@@ -1906,6 +2054,57 @@ public class IRCodeGenerator
         classBuilder.EndClass();
     }
 
+    /// <summary>
+    /// Emits a delegate value for a named function (method group), so
+    /// <c>var f = SomeFunc;</c> and passing <c>SomeFunc</c> where a delegate is
+    /// expected behave like a lambda with the same target. Instance functions
+    /// carry <c>this</c> as the closure (the VM prepends it as the receiver on
+    /// invoke); static ones have no closure.
+    /// </summary>
+    private void EmitFunctionDelegate(InstructionBuilder ib, FunctionDeclaration fn, IdentifierExpression id)
+    {
+        EnsureDelegateClass();
+        var declaringType = fn.ContractName != null ? ResolveTypeName(fn.ContractName) : "Global";
+
+        ib.Newobj(new TypeRef(DelegateClassName));   // [d]
+        ib.Dup();                                    // [d, d]
+        if (fn.IsInstance)
+        {
+            if (_thisArgIndex != null) ib.Ldarg(_thisArgIndex.Value);
+            else
+            {
+                ReportInstanceMemberInStaticContext(id.Name, id.Line, id.Column);
+                ib.Ldnull();
+            }
+        }
+        else ib.Ldnull();
+        ib.Stfld(new FieldReference(new TypeRef(DelegateClassName), DelegateClosureField, TypeRef.Object)); // [d]
+        ib.Dup();                                    // [d, d]
+        ib.Ldstr($"{declaringType}.{ResolveSpecializedMethodName(fn)}"); // [d, d, s]
+        ib.Stfld(new FieldReference(new TypeRef(DelegateClassName), DelegateTargetField, TypeRef.String));  // [d]
+    }
+
+    /// <summary>
+    /// Emits a delegate for a method group (<c>this.Bump</c>, <c>c.Bump</c>,
+    /// <c>Program.Add</c>). An instance method carries the receiver as the
+    /// closure, so the VM prepends it as <c>this</c> when the delegate is
+    /// invoked; a static one has no closure.
+    /// </summary>
+    private void EmitMethodGroupDelegate(InstructionBuilder ib, FunctionDeclaration fn, Expression? receiver, Dictionary<string, int> paramMap)
+    {
+        EnsureDelegateClass();
+        var declaringType = fn.ContractName != null ? ResolveTypeName(fn.ContractName) : "Global";
+
+        ib.Newobj(new TypeRef(DelegateClassName));   // [d]
+        ib.Dup();                                    // [d, d]
+        if (receiver != null) GenerateExpression(ib, receiver, paramMap); // [d, d, recv]
+        else ib.Ldnull();                            // [d, d, nil]
+        ib.Stfld(new FieldReference(new TypeRef(DelegateClassName), DelegateClosureField, TypeRef.Object)); // [d]
+        ib.Dup();                                    // [d, d]
+        ib.Ldstr($"{declaringType}.{ResolveSpecializedMethodName(fn)}"); // [d, d, s]
+        ib.Stfld(new FieldReference(new TypeRef(DelegateClassName), DelegateTargetField, TypeRef.String));  // [d]
+    }
+
     private void GenerateStatement(InstructionBuilder ib, Contract.Compiler.AST.Statement stmt, Dictionary<string, int> paramMap)
     {
         string? source = GetSourceLine(stmt.Line);
@@ -1941,11 +2140,12 @@ public class IRCodeGenerator
                     break;
                 }
 
-                _variableTypes[v.Name] = v.Type;
+                var declaredLocalType = ApplyFnTypeMap(v.Type);
+                _variableTypes[v.Name] = declaredLocalType;
                 _lambdaBodyLocals?.Add(v.Name);
-                if (v.Type is TypeDescriptor.Function fnLocalType)
+                if (declaredLocalType is TypeDescriptor.Function fnLocalType)
                     _functionTypedLocals[v.Name] = fnLocalType;
-                else if (v.Type is TypeDescriptor.GenericInstance gLocal && TryGetDelegateFunctionType(gLocal, out var gfLocal))
+                else if (declaredLocalType is TypeDescriptor.GenericInstance gLocal && TryGetDelegateFunctionType(gLocal, out var gfLocal))
                     _functionTypedLocals[v.Name] = gfLocal;
                 if (IsCaptured(v.Name))
                 {
@@ -2434,6 +2634,17 @@ public class IRCodeGenerator
                             string wire = shadowWire.Contains('.') ? shadowWire[(shadowWire.LastIndexOf('.') + 1) ..] : shadowWire;
                             then.Call(new MethodReference(new TypeRef(wire), safeExpr.Property, TypeRef.Object, new List<TypeRef> { TypeRef.Object }));
                         }
+                        else if (safeExpr.Property is "Length" or "Count"
+                            && FieldDeclaringTypeName(saTypeName, safeExpr.Property, staticOnly: false) == null)
+                        {
+                            // String/array length has no field record: match the
+                            // plain member-access path (String binding for
+                            // strings, len opcode for arrays).
+                            if (saTypeName == "string" && safeExpr.Property == "Length")
+                                then.Call(StringLengthReference);
+                            else
+                                then.Ldlen();
+                        }
                         else
                         {
                             // Determine the field type
@@ -2482,6 +2693,15 @@ public class IRCodeGenerator
                     // Captured var: read through the shared display's field.
                     LoadClosure(ib);
                     ib.Ldfld(CaptureFieldReference(id.Name));
+                    break;
+                }
+                // A named function used as a value (method group), e.g.
+                // `var f = SomeFunc;` or passing `SomeFunc` where a delegate is
+                // expected. Parameters and locals shadow the function name.
+                if (!paramMap.ContainsKey(id.Name) && !_declaredLocals.Contains(id.Name)
+                    && FindFunction(id.Name) is FunctionDeclaration fnValue)
+                {
+                    EmitFunctionDelegate(ib, fnValue, id);
                     break;
                 }
                 if (paramMap.TryGetValue(id.Name, out int argIdx)) ib.Ldarg(argIdx);
@@ -2808,6 +3028,11 @@ public class IRCodeGenerator
                 break;
 
             case CallExpression call:
+                if (call.ImplicitNew != null)
+                {
+                    GenerateExpression(ib, call.ImplicitNew, paramMap);
+                    break;
+                }
                 // Instance methods declare 'this' as param 0, and the runtime
                 // pops call args in reverse into the callee's locals — so the
                 // receiver must be pushed FIRST (before the arguments) to land
@@ -2872,7 +3097,8 @@ public class IRCodeGenerator
                     // bridge which marshals by the value tag).
                     var prevArgIntLitType = _expectedIntLiteralType;
                     var argParamType = callParams != null && paramIdx < callParams.Count ? callParams[paramIdx].Type : null;
-                    if (argParamType is TypeDescriptor.Named argNamed && argNamed.Name is "long" or "int64"
+                    if (argParamType != null && ApplyFnTypeMap(argParamType) is TypeDescriptor.Named argNamed
+                        && argNamed.Name is "long" or "int64"
                         && IsPlainIntLiteral(arg))
                         _expectedIntLiteralType = TypeRef.Int64;
 
@@ -2946,15 +3172,19 @@ public class IRCodeGenerator
                     // receiver becomes argument 0), exactly like a ClrImport
                     // static call. Contract-native extends target the receiver
                     // type as before.
-                    if (extFunc.IsExternal)
-                        paramTypes.Insert(0, TypeRef.Object);
+                    // The receiver is pushed first by the argument loop, so it
+                    // is always argument 0 of the extension method (`this`),
+                    // for Contract-native and assembly-linked extensions alike.
+                    paramTypes.Insert(0, TypeRef.Object);
                     // The extension method's first parameter is the receiver type;
                     // we already pushed the receiver above via the argument loop.
+                    // Extension method call: obj.method(args) → Type.Method(obj, args).
+                    var extMethodName = ResolveSpecializedMethodName(extFunc);
                     var target = new MethodReference(
                         new TypeRef(extFunc.IsExternal
                             ? (extFunc.ContractName ?? extFunc.ExtensionTargetType ?? "TODO")
                             : (extFunc.ExtensionTargetType ?? "TODO")),
-                        extFunc.Name,
+                        extMethodName,
                         returnType,
                         paramTypes);
                     ib.Call(target);
@@ -3017,7 +3247,7 @@ public class IRCodeGenerator
                     // on args[0]). User-contract/native-binding methods use
                     // callvirt so the runtime can refine the target through the
                     // receiver's concrete type chain (virtual dispatch).
-                    var clrInstanceRef = new MethodReference(new TypeRef(instanceTarget), instanceFunc.Name, returnType, paramTypes);
+                    var clrInstanceRef = new MethodReference(new TypeRef(instanceTarget), ResolveSpecializedMethodName(instanceFunc), returnType, paramTypes);
                     if (isClrImportInstance)
                         ib.Call(clrInstanceRef);
                     else
@@ -3042,7 +3272,8 @@ public class IRCodeGenerator
                             : staticFunc.TypeArguments.Count > 0
                                 ? MaterializedContractName(staticFunc.ContractName ?? "", staticFunc.TypeArguments)
                                 : ResolveTypeName(staticFunc.ContractName ?? "Global");
-                    ib.Call(new MethodReference(new TypeRef(staticTarget), staticFunc.Name, returnType, paramTypes));
+                    var staticMethodName = ResolveSpecializedMethodName(staticFunc);
+                    ib.Call(new MethodReference(new TypeRef(staticTarget), staticMethodName, returnType, paramTypes));
                 }
                 else if (call.Callee is IdentifierExpression calleeIdent)
                 {
@@ -3083,7 +3314,7 @@ public class IRCodeGenerator
                     }
                     else
                     {
-                        var target = ResolveFunctionReference("this", calleeIdent.Name, call.Arguments.Count);
+                        var target = ResolveFunctionReference("this", calleeIdent.Name, call.Arguments.Count, call.Symbol as FunctionDeclaration);
                         ib.Call(target);
                     }
                 }
@@ -3095,74 +3326,81 @@ public class IRCodeGenerator
                     GenerateExpression(ib, newExpr.Size, paramMap);
                     ib.Newarr(MapType(newExpr.TypeName));
                 }
-                else if (NativeBindingFor(newExpr.TypeName) is string nativeBinding)
-                {
-                    // Native-bound contract: new Window() constructs the host
-                    // object through the module's Create method. The call's
-                    // result is an external object handle, pushed on the stack.
-                    ib.Call(new MethodReference(new TypeRef(nativeBinding), "Create", TypeRef.Object, new List<TypeRef>()));
-                }
-                else if (_clrImports.TryGetValue(newExpr.TypeName, out var clrConstructTarget))
-                {
-                    // ClrImport instance facade: new Facade(args) invokes the
-                    // CLR type's public constructor. The result is a CLR object
-                    // stored as an external handle on the VM stack. The runtime
-                    // resolver dispatches the ".ctor" name to the matching
-                    // public constructor and returns the new instance.
-                    foreach (var arg in newExpr.Arguments)
-                        GenerateExpression(ib, arg, paramMap);
-                    var ctorArgTypes = newExpr.Arguments.Select(_ => TypeRef.Int32).ToList();
-                    ib.Call(new MethodReference(new TypeRef(clrConstructTarget), ".ctor", TypeRef.Object, ctorArgTypes));
-                }
                 else
                 {
-                    // new Type() / new Type(args) — allocate, then run the
-                    // constructor so field initializers execute. The VM's newobj
-                    // only allocates; the ctor (this + params, named ".ctor") is
-                    // invoked explicitly. Stack: [obj] → [obj,obj] → [obj,obj,args...]
-                    // → call pops in reverse into locals → ret pushes nil → pop.
-                    // Generic instantiation (new Box<int>(5)) allocates the
-                    // materialized name (Box<int32>) and substitutes the ctor's
-                    // type params.
                     var typeParamMap = newExpr.TypeArguments.Count > 0
                         ? BuildTypeParamMap(newExpr.TypeName, newExpr.TypeArguments)
                         : null;
                     var qualifiedNewType = typeParamMap != null
                         ? MaterializedContractName(newExpr.TypeName, newExpr.TypeArguments)
                         : ResolveTypeName(newExpr.TypeName);
-                    ib.Newobj(new TypeRef(qualifiedNewType));
-                    var contract = _program?.Contracts.FirstOrDefault(c => c.Name == newExpr.TypeName || c.FullName == newExpr.TypeName);
-                    var ctor = contract?.Constructors.FirstOrDefault(c => c.Parameters.Count == newExpr.Arguments.Count);
-                    if (ctor != null)
+
+                    if (NativeBindingFor(newExpr.TypeName) is string nativeBinding)
                     {
-                        ib.Dup();   // the receiver — pushed FIRST (it is param 0)
+                        // Native-bound contract: new Window() constructs the host
+                        // object through the module's Create method. The call's
+                        // result is an external object handle, pushed on the stack.
+                        ib.Call(new MethodReference(new TypeRef(nativeBinding), "Create", TypeRef.Object, new List<TypeRef>()));
+                    }
+                    else if (_clrImports.TryGetValue(newExpr.TypeName, out var clrConstructTarget))
+                    {
+                        // ClrImport instance facade: new Facade(args) invokes the
+                        // CLR type's public constructor. The result is a CLR object
+                        // stored as an external handle on the VM stack. The runtime
+                        // resolver dispatches the ".ctor" name to the matching
+                        // public constructor and returns the new instance.
                         foreach (var arg in newExpr.Arguments)
                             GenerateExpression(ib, arg, paramMap);
-                        var argTypes = ctor.Parameters
-                            .Select(p => typeParamMap != null ? SubstituteTypeParams(p.Type, typeParamMap) : p.Type)
-                            .Select(MapType)
-                            .ToList();
-                        ib.Call(new MethodReference(
-                            new TypeRef(qualifiedNewType),
-                            ".ctor",
-                            TypeRef.Void,
-                            new List<TypeRef> { TypeRef.Object }.Concat(argTypes).ToList()));
-                        ib.Pop();
+                        var ctorArgTypes = newExpr.Arguments.Select(_ => TypeRef.Int32).ToList();
+                        ib.Call(new MethodReference(new TypeRef(clrConstructTarget), ".ctor", TypeRef.Object, ctorArgTypes));
                     }
-                    else if (FindStruct(newExpr.TypeName) is StructDeclaration structDecl)
+                    else
                     {
-                        // new Color(255, 0, 0, 255) — allocate, then assign
-                        // fields positionally. Stack: [obj] → dup → [obj,obj] →
-                        // push value → [obj,obj,v] → stfld → [obj]; the object
-                        // stays as the expression result.
-                        int n = Math.Min(structDecl.Fields.Count, newExpr.Arguments.Count);
-                        for (int fi = 0; fi < n; fi++)
+                        // new Type() / new Type(args) — allocate, then run the
+                        // constructor so field initializers execute. The VM's newobj
+                        // only allocates; the ctor (this + params, named ".ctor") is
+                        // invoked explicitly. Stack: [obj] → [obj,obj] → [obj,obj,args...]
+                        // → call pops in reverse into locals → ret pushes nil → pop.
+                        // Generic instantiation (new Box<int>(5)) allocates the
+                        // materialized name (Box<int32>) and substitutes the ctor's
+                        // type params.
+                        ib.Newobj(new TypeRef(qualifiedNewType));
+                        var contract = _program?.Contracts.FirstOrDefault(c => c.Name == newExpr.TypeName || c.FullName == newExpr.TypeName);
+                        var ctor = contract?.Constructors.FirstOrDefault(c => c.Parameters.Count == newExpr.Arguments.Count);
+                        if (ctor != null)
                         {
-                            ib.Dup();
-                            GenerateExpression(ib, newExpr.Arguments[fi], paramMap);
-                            ib.Stfld(new FieldReference(new TypeRef(qualifiedNewType), structDecl.Fields[fi].Name, MapType(structDecl.Fields[fi].Type)));
+                            ib.Dup();   // the receiver — pushed FIRST (it is param 0)
+                            foreach (var arg in newExpr.Arguments)
+                                GenerateExpression(ib, arg, paramMap);
+                            var argTypes = ctor.Parameters
+                                .Select(p => typeParamMap != null ? SubstituteTypeParams(p.Type, typeParamMap) : p.Type)
+                                .Select(MapType)
+                                .ToList();
+                            ib.Call(new MethodReference(
+                                new TypeRef(qualifiedNewType),
+                                ".ctor",
+                                TypeRef.Void,
+                                new List<TypeRef> { TypeRef.Object }.Concat(argTypes).ToList()));
+                            ib.Pop();
+                        }
+                        else if (FindStruct(newExpr.TypeName) is StructDeclaration structDecl)
+                        {
+                            // new Color(255, 0, 0, 255) — allocate, then assign
+                            // fields positionally. Stack: [obj] → dup → [obj,obj] →
+                            // push value → [obj,obj,v] → stfld → [obj]; the object
+                            // stays as the expression result.
+                            int n = Math.Min(structDecl.Fields.Count, newExpr.Arguments.Count);
+                            for (int fi = 0; fi < n; fi++)
+                            {
+                                ib.Dup();
+                                GenerateExpression(ib, newExpr.Arguments[fi], paramMap);
+                                ib.Stfld(new FieldReference(new TypeRef(qualifiedNewType), structDecl.Fields[fi].Name, MapType(structDecl.Fields[fi].Type)));
+                            }
                         }
                     }
+
+                    if (newExpr.Initializer.Count > 0)
+                        EmitInitializer(ib, newExpr, paramMap, qualifiedNewType);
                 }
                 break;
 
@@ -3278,13 +3516,31 @@ public class IRCodeGenerator
                     }
                     // Array length accesses (`arr.Length` / `arr.Count`) must stay
                     // a len opcode even when the chain's declaring contract is
-                    // shadow-bound (a user contract named like the builtin List):
+                    // shadow-bound (a user contract named like a builtin module):
                     // the shadow fallback below would otherwise emit a
                     // `<wire>.Count(object)` call against the pushed ARRAY value.
                     if (mem.Property is "Length" or "Count" && IsArrayReceiver(mem.Object))
                     {
                         GenerateExpression(ib, mem.Object, paramMap);
                         ib.Ldlen();
+                        break;
+                    }
+                    // Instance method used as a value (method group): `this.Bump`
+                    // or `c.Bump` becomes a delegate carrying the receiver as its
+                    // closure. A real field with the same name wins.
+                    if (FindContract(memObjName) is { } memGroupContract
+                        && FieldDeclaringTypeName(memObjName, mem.Property, staticOnly: false) == null
+                        && FindMethodIncludingBase(memGroupContract, mem.Property, instanceOnly: true) is FunctionDeclaration memGroupFn)
+                    {
+                        EmitMethodGroupDelegate(ib, memGroupFn, mem.Object, paramMap);
+                        break;
+                    }
+                    // Static function used as a value: Program.Add / Type.Method.
+                    if (FindContract(memObjName) is { } staticGroupContract
+                        && FieldDeclaringTypeName(memObjName, mem.Property, staticOnly: true) == null
+                        && FindMethodIncludingBase(staticGroupContract, mem.Property, instanceOnly: false) is { IsStatic: true } staticGroupFn)
+                    {
+                        EmitMethodGroupDelegate(ib, staticGroupFn, null, paramMap);
                         break;
                     }
                     // Type-rooted instance access (`GameRoot.SelectedWorld`):
@@ -3336,8 +3592,12 @@ public class IRCodeGenerator
                     if (mem.Property is "Length" or "Count"
                         && FieldDeclaringTypeName(memObjName, mem.Property, staticOnly: false) == null)
                     {
-                        // Array length (no contract field by this name shadows it)
-                        ib.Ldlen();
+                        // Strings aren't arrays (ldlen can't read them): use the
+                        // String binding. Arrays keep the len opcode.
+                        if (memObjName == "string" && mem.Property == "Length")
+                            ib.Call(StringLengthReference);
+                        else
+                            ib.Ldlen();
                     }
                     else
                     {
@@ -3498,8 +3758,11 @@ public class IRCodeGenerator
 
     private TypeRef MapType(string type) => MapType(TypeDescriptor.Parse(type));
 
-    private TypeRef MapType(TypeDescriptor type) => type switch
+    private TypeRef MapType(TypeDescriptor type)
     {
+        type = ApplyFnTypeMap(type);
+        return type switch
+        {
         TypeDescriptor.Named n => MapNamedType(n.Name),
         TypeDescriptor.ArrayOf a => new TypeRef($"{MapType(a.Element).Name}[]"),
         // Function types are represented as object handles in the wire model
@@ -3511,13 +3774,14 @@ public class IRCodeGenerator
         // runtime's Delegate class.
         TypeDescriptor.GenericInstance g when TryGetDelegateFunctionType(g, out _) => new TypeRef(DelegateClassName),
         // User generic contracts (Box<int>) materialize to their concrete name
-        // (Box<int32>); stdlib generics (List/Dict) stay erased object handles.
+        // (Box<int32>).
         TypeDescriptor.GenericInstance g when IsUserGenericContract(g.Name) => new TypeRef(MaterializedContractName(g)),
-        // Generic instances are type-erased: the runtime sees the object-backed
-        // collection class (List/Dict), so the wire type is object.
+        // Generic instances that aren't registered generic contracts erase to
+        // object handles.
         TypeDescriptor.GenericInstance => TypeRef.Object,
         _ => TypeRef.Int32
-    };
+        };
+    }
 
     /// <summary>True when <paramref name="name"/> is a user-declared generic contract.</summary>
     private bool IsUserGenericContract(string name)
@@ -3528,97 +3792,63 @@ public class IRCodeGenerator
     private int _matchTempCounter;
 
     /// <summary>
-    /// Lowers <c>for x in iterable</c> (FEATURE_PROPOSALS §5). Ranges desugar
-    /// to the C-style loop; arrays use ldlen/ldelem, List&lt;T&gt; uses
-    /// List.Count/List.Get, and Dict&lt;K,V&gt; iterates Dict.Keys with Dict.Get
-    /// for the pair form. All protocols evaluate the iterable once into temps:
+    /// Lowers <c>for x in iterable</c> (FEATURE_PROPOSALS A5). Arrays use
+    /// ldlen/ldelem, strings read characters via the String binding, and every
+    /// other iterable (ranges and contracts, including List&lt;T&gt;/Dict&lt;K,V&gt;)
+    /// uses the enumerator-pattern protocol. All protocols evaluate the
+    /// iterable once into temps:
     /// <code>
-    /// __coll = iterable;  __len = count(__coll) [or keys];  __i = 0;
-    /// while (__i &lt; __len) { item = __coll[__i] (+ v = Get(k)); body; __i += 1 }
+    /// __coll = iterable;  __len = count(__coll);  __i = 0;
+    /// while (__i &lt; __len) { item = __coll[__i]; body; __i += 1 }
     /// </code>
     /// </summary>
     private void GenerateForInStatement(InstructionBuilder ib, Contract.Compiler.AST.ForInStatement forIn, Dictionary<string, int> paramMap)
     {
         int temp = ++_matchTempCounter;
-        string collName = $"__forArr_{temp}";
-        string lenName = $"__forLen_{temp}";
-        string idxName = $"__forIdx_{temp}";
-        string dictName = $"__forDict_{temp}";
-        string keyName = $"__forKey_{temp}";
-        string valName = $"__forVal_{temp}";
 
-        // Enumerator-pattern loops (custom contracts and Range — ranges are
-        // Range values now, not a desugared C-style loop) drive the
-        // GetEnumerator/MoveNext/Current protocol instead of the index
-        // skeleton below.
+        // Enumerator-pattern loops (contracts and Range - ranges are Range
+        // values now, not a desugared C-style loop) drive the
+        // GetEnumerator/MoveNext/Current protocol.
         if (forIn.Kind == IterationKind.Pattern)
         {
             GeneratePatternForInStatement(ib, forIn, paramMap, temp);
             return;
         }
 
-        bool isDict = forIn.IsDictionary;
+        string collName = $"__forArr_{temp}";
+        string lenName = $"__forLen_{temp}";
+        string idxName = $"__forIdx_{temp}";
 
         // The bound element's local type: typed for arrays of named types,
         // object otherwise.
         TypeRef elemRef = TypeRef.Object;
-        if (!isDict && forIn.ResolvedElementType is TypeDescriptor.ArrayOf { Element: TypeDescriptor.Named an } && !an.IsEmpty)
+        if (forIn.ResolvedElementType is TypeDescriptor.ArrayOf { Element: TypeDescriptor.Named an } && !an.IsEmpty)
             elemRef = MapType(forIn.ResolvedElementType);
 
         ib.Local(collName, TypeRef.Object);
         ib.Local(lenName, TypeRef.Int32);
         ib.Local(idxName, TypeRef.Int32);
-        if (isDict)
-        {
-            ib.Local(dictName, TypeRef.Object);
-            ib.Local(keyName, TypeRef.Object);
-            ib.Local(valName, TypeRef.Object);
-        }
         EnsureLocal(ib, forIn.Variable, elemRef);
-        if (isDict && forIn.ValueVariable != null)
-            EnsureLocal(ib, forIn.ValueVariable, TypeRef.Object);
 
         // Loop variables never pass through a VariableDeclaration, so teach
-        // the member-access resolver their types explicitly — otherwise
+        // the member-access resolver their types explicitly - otherwise
         // `elem.Field` on a loop variable resolves against the variable
         // NAME instead of its type ("Unresolved field 'p.Key'").
         if (forIn.ResolvedElementType != null)
-            _variableTypes[forIn.Variable] = forIn.ResolvedElementType;
-        if (forIn.ValueVariable != null && forIn.ResolvedValueType != null)
-            _variableTypes[forIn.ValueVariable] = forIn.ResolvedValueType;
+            _variableTypes[forIn.Variable] = ApplyFnTypeMap(forIn.ResolvedElementType);
 
-        // __coll = iterable (and __dict = d for the pair form).
+        // __coll = iterable.
         GenerateExpression(ib, forIn.Iterable, paramMap);
-        if (isDict)
-        {
-            ib.Dup();
-            ib.Stloc(dictName);
-        }
         ib.Stloc(collName);
 
-        // __len = count: arrays → ldlen; List → List.Count; Dict → len(Dict.Keys(d)).
-        // Protocol calls go straight to the stdlib bindings — these nodes are
-        // synthesized here (post-analysis), so they carry no resolver symbols.
+        // __len = count: strings use String.Length, arrays use ldlen.
         if (forIn.Kind == IterationKind.StringChars)
         {
             ib.Ldloc(collName);
             ib.Call(StringLengthReference);
         }
-        else if (!isDict && forIn.IsArray)
-        {
-            ib.Ldloc(collName);
-            ib.Ldlen();
-        }
-        else if (!isDict)
-        {
-            ib.Ldloc(collName);
-            ib.Call(ListCountReference);
-        }
         else
         {
-            ib.Ldloc(dictName);
-            ib.Call(DictKeysReference);
-            ib.Stloc(collName);   // the temp now holds the keys array
             ib.Ldloc(collName);
             ib.Ldlen();
         }
@@ -3641,11 +3871,11 @@ public class IRCodeGenerator
 
         ib.While("stack", body =>
         {
-            // Runtime while(stack) convention: the condition was duped — drop
+            // Runtime while(stack) convention: the condition was duped - drop
             // our copy; the trailing recompute below feeds the next test.
             body.Pop();
 
-            // Bind the iteration variable(s).
+            // Bind the iteration variable.
             if (forIn.Kind == IterationKind.StringChars)
             {
                 // Strings iterate their characters (1-char strings).
@@ -3654,49 +3884,12 @@ public class IRCodeGenerator
                 body.Call(StringCharAtReference);
                 body.Stloc(forIn.Variable);
             }
-            else if (!isDict)
-            {
-                if (forIn.IsArray)
-                {
-                    body.Ldloc(collName);
-                    body.Ldloc(idxName);
-                    body.Ldelem();
-                }
-                else
-                {
-                    body.Ldloc(collName);
-                    body.Ldloc(idxName);
-                    body.Call(ListGetReference);
-                }
-                body.Stloc(forIn.Variable);
-            }
             else
             {
-                // k = keys[i]; v = Dict.Get(d, k)
                 body.Ldloc(collName);
                 body.Ldloc(idxName);
                 body.Ldelem();
-                body.Stloc(keyName);
-
-                body.Ldloc(dictName);
-                body.Ldloc(keyName);
-                body.Call(DictGetReference);
-                body.Stloc(valName);
-
-                if (forIn.ValueVariable != null)
-                {
-                    body.Ldloc(keyName);
-                    body.Stloc(forIn.Variable);
-                    body.Ldloc(valName);
-                    body.Stloc(forIn.ValueVariable!);
-                }
-                else
-                {
-                    // Single-var form: the element is a KeyValuePair<K, V>,
-                    // exactly like enumerating IEnumerable<KeyValuePair<K, V>>.
-                    EmitKeyValuePair(body, forIn, keyName, valName);
-                    body.Stloc(forIn.Variable);
-                }
+                body.Stloc(forIn.Variable);
             }
 
             GenerateStatement(body, forIn.Body, paramMap);
@@ -3709,29 +3902,8 @@ public class IRCodeGenerator
         });
         _loopContinueEmitters.Pop();
         ib.Pop();   // consume the loop's final condition value
-
-        // For the Dict path we need the ORIGINAL dict for Get calls — keep it
-        // in its own temp alongside the keys array.
     }
 
-    /// <summary>Constructs a <c>KeyValuePair&lt;K, V&gt;</c> (prelude contract)
-    /// from the key/val temps and leaves it on the stack.</summary>
-    private void EmitKeyValuePair(InstructionBuilder ib, Contract.Compiler.AST.ForInStatement forIn, string keyName, string valName)
-    {
-        string kvpWire = forIn.ResolvedElementType is TypeDescriptor.GenericInstance kvp
-            ? MaterializedContractName(kvp)
-            : "KeyValuePair";
-        var keyRef = forIn.ResolvedKeyType != null ? MapType(forIn.ResolvedKeyType) : TypeRef.Object;
-        var valRef = forIn.ResolvedValueType != null ? MapType(forIn.ResolvedValueType) : TypeRef.Object;
-        ib.Newobj(new TypeRef(kvpWire));
-        ib.Dup();
-        ib.Ldloc(keyName);
-        ib.Ldloc(valName);
-        ib.Call(new MethodReference(
-            new TypeRef(kvpWire), ".ctor", TypeRef.Void,
-            new List<TypeRef> { TypeRef.Object, keyRef, valRef }));
-        ib.Pop();
-    }
 
     /// <summary>Wire name for a pattern-protocol declaring type: the
     /// materialized name for generic user contracts, otherwise the resolved
@@ -3766,9 +3938,10 @@ public class IRCodeGenerator
         // Same loop-variable registration as the index skeleton: member
         // access on the bound variables needs their static types.
         if (forIn.ResolvedElementType != null)
-            _variableTypes[forIn.Variable] = forIn.ResolvedElementType;
+            if (forIn.ResolvedElementType != null)
+            _variableTypes[forIn.Variable] = ApplyFnTypeMap(forIn.ResolvedElementType);
         if (forIn.ValueVariable != null && forIn.ResolvedValueType != null)
-            _variableTypes[forIn.ValueVariable] = forIn.ResolvedValueType;
+            _variableTypes[forIn.ValueVariable] = ApplyFnTypeMap(forIn.ResolvedValueType);
 
         string iterWire = WireNameForPattern(forIn.IterableType, forIn.GetEnumeratorContractName);
         string enumWire = WireNameForPattern(forIn.EnumeratorType, forIn.EnumeratorContractName);
@@ -4113,13 +4286,14 @@ public class IRCodeGenerator
     private TypeDescriptor.Function? GetCallFunctionType(CallExpression call)
     {
         // f() where the resolved declaration's return type is a function type.
-        if (call.Symbol is FunctionDeclaration fd)
+        if (call.Symbol is FunctionDeclaration fd && fd.ReturnType != null)
         {
-            if (fd.ReturnType is TypeDescriptor.Function fn)
+            var retType = ApplyFnTypeMap(fd.ReturnType);
+            if (retType is TypeDescriptor.Function fn)
                 return fn;
             // f() where the declared return type is Delegate<F> — unwrap to F so
             // f()(args) resolves the outer invocation's parameter list.
-            if (fd.ReturnType is TypeDescriptor.GenericInstance gRet
+            if (retType is TypeDescriptor.GenericInstance gRet
                 && TryGetDelegateFunctionType(gRet, out var fnRet))
                 return fnRet;
         }
@@ -4204,10 +4378,9 @@ public class IRCodeGenerator
     private TypeRef MapNamedType(string type)
     {
         if (string.IsNullOrEmpty(type)) return TypeRef.Int32;
-        // Function-level type params erase to object (a function is a single
-        // runtime entity); contract type params stay literal (the VM
-        // substitutes them during materialization).
-        if (_currentFnTypeParams.Contains(type)) return TypeRef.Object;
+        // Contract type params stay literal (the VM substitutes them during
+        // materialization); function type params were already resolved by
+        // ApplyFnTypeMap before this mapping runs.
         if (_currentTypeParams.Contains(type)) return new TypeRef(type);
         return type.ToLower() switch {
             "string" => TypeRef.String,
@@ -4335,6 +4508,74 @@ public class IRCodeGenerator
     /// </summary>
     private TypeRef? _currentMethodReturnType;
 
+    /// <summary>
+    /// Emits the operations of a <c>{ ... }</c> initializer. The constructed
+    /// object is on top of the stack on entry and left there afterwards: each
+    /// assignment/call duplicates it, pushes its operands, consumes the copy,
+    /// and discards the call's Nil result.
+    /// </summary>
+    private void EmitInitializer(InstructionBuilder ib, NewExpression newExpr, Dictionary<string, int> paramMap, string qualifiedNewType)
+    {
+        foreach (var item in newExpr.Initializer)
+        {
+            switch (item.Kind)
+            {
+                case InitializerItemKind.MemberAssignment:
+                {
+                    string name = item.MemberName ?? "";
+                    string declWire = FieldDeclaringTypeName(qualifiedNewType, name, staticOnly: false) ?? qualifiedNewType;
+                    var fieldType = FindFieldType(declWire, name);
+                    ib.Dup();
+                    if (item.Arguments.Count > 0)
+                        GenerateExpression(ib, item.Arguments[0], paramMap);
+                    else
+                        ib.Ldnull();
+                    ib.Stfld(new FieldReference(new TypeRef(declWire), name, fieldType));
+                    break;
+                }
+
+                case InitializerItemKind.CollectionAdd:
+                case InitializerItemKind.IndexAssignment:
+                {
+                    ib.Dup();
+                    if (item.Kind == InitializerItemKind.IndexAssignment)
+                        foreach (var idx in item.Indices)
+                            GenerateExpression(ib, idx, paramMap);
+                    foreach (var arg in item.Arguments)
+                        GenerateExpression(ib, arg, paramMap);
+
+                    if (item.Symbol is FunctionDeclaration member)
+                    {
+                        ib.Callvirt(BuildInitializerInstanceRef(member, qualifiedNewType));
+                    }
+                    else if (item.Symbol is ExternalMethod helper)
+                    {
+                        var paramTypes = helper.Parameters.Select(p => MapTypeFromSystemType(p.Type)).ToList();
+                        ib.Call(new MethodReference(
+                            new TypeRef(helper.ClassName),
+                            helper.MethodName,
+                            MapTypeFromSystemType(helper.ReturnType),
+                            paramTypes));
+                    }
+                    ib.Pop();
+                    break;
+                }
+            }
+        }
+    }
+
+    private MethodReference BuildInitializerInstanceRef(FunctionDeclaration member, string fallbackOwner)
+    {
+        string owner = member.TypeArguments.Count > 0
+            ? MaterializedContractName(member.ContractName ?? fallbackOwner, member.TypeArguments)
+            : ResolveTypeName(member.ContractName ?? fallbackOwner);
+        var returnType = member.ReturnType != null ? MapType(member.ReturnType) : TypeRef.Int32;
+        var paramTypes = new List<TypeRef> { TypeRef.Object };
+        foreach (var p in member.Parameters)
+            paramTypes.Add(MapType(p.Type));
+        return new MethodReference(new TypeRef(owner), member.Name, returnType, paramTypes);
+    }
+
     /// <summary>The host module name for a native-bound contract type, or null.</summary>
     private string? NativeBindingFor(string typeName)
     {
@@ -4428,18 +4669,6 @@ public class IRCodeGenerator
 
     // for-in index protocol (§5) — direct stdlib bindings, emitted without
     // resolver symbols because they are synthesized post-analysis.
-    private static readonly MethodReference ListCountReference = new(
-        new TypeRef("List"), "Count", TypeRef.Int32,
-        new List<TypeRef> { TypeRef.Object });
-    private static readonly MethodReference ListGetReference = new(
-        new TypeRef("List"), "Get", TypeRef.Object,
-        new List<TypeRef> { TypeRef.Object, TypeRef.Int32 });
-    private static readonly MethodReference DictKeysReference = new(
-        new TypeRef("Dict"), "Keys", TypeRef.Object,
-        new List<TypeRef> { TypeRef.Object });
-    private static readonly MethodReference DictGetReference = new(
-        new TypeRef("Dict"), "Get", TypeRef.Object,
-        new List<TypeRef> { TypeRef.Object, TypeRef.Object });
     // String iteration: for (c in str) reads characters via the String binding.
     private static readonly MethodReference StringLengthReference = new(
         new TypeRef("String"), "Length", TypeRef.Int32,
@@ -4448,9 +4677,120 @@ public class IRCodeGenerator
         new TypeRef("String"), "CharAt", TypeRef.String,
         new List<TypeRef> { TypeRef.String, TypeRef.Int32 });
 
-    private MethodReference ResolveFunctionReference(string fallbackDeclaringType, string name, int argCount)
+    /// <summary>
+    /// Returns the method name a call to <paramref name="symbol"/> must target.
+    /// Non-generic calls keep their declared name; a call whose type parameters
+    /// were substituted targets (and queues, on first use) the monomorphized
+    /// copy for the concrete argument tuple.
+    /// </summary>
+    private string ResolveSpecializedMethodName(FunctionDeclaration symbol)
     {
-        var func = FindFunction(name);
+        if (symbol.GenericOrigin == null || symbol.FunctionTypeArguments.Count == 0)
+            return symbol.Name;
+        return GetOrRegisterSpecialization(symbol.GenericOrigin, symbol.FunctionTypeArguments);
+    }
+
+    /// <summary>
+    /// Queues a specialized copy of <paramref name="origin"/> for the concrete
+    /// type arguments (after resolving the caller's own function type
+    /// parameters) and returns the mangled method name call sites emit.
+    /// </summary>
+    private string GetOrRegisterSpecialization(FunctionDeclaration origin, IReadOnlyList<TypeDescriptor> symbolArgs)
+    {
+        int typeParamCount = origin.TypeParameters.Count;
+        if (typeParamCount == 0) return origin.Name;
+
+        // External/compiled declarations have no body to specialize; keep the
+        // legacy call to the declaration's own name.
+        if (origin.Body == null) return origin.Name;
+
+        var args = new List<TypeDescriptor>(typeParamCount);
+        for (int i = 0; i < typeParamCount; i++)
+        {
+            if (i < symbolArgs.Count)
+                args.Add(ApplyFnTypeMap(symbolArgs[i]));
+            else
+                args.Add(new TypeDescriptor.Named("object"));
+        }
+
+        string declaringClass = DeclaringClassFor(origin);
+        bool classIsGeneric = FindContract(declaringClass)?.IsGeneric ?? false;
+
+        var wireNames = args.Select(a => MapType(a).Name).ToList();
+        string argsKey = string.Join("|", wireNames);
+        var key = (origin, argsKey);
+        if (_specializationsByKey.TryGetValue(key, out var existing))
+            return existing.MangledName;
+
+        string mangled = origin.Name + "__mono__" +
+            string.Join("__", wireNames.Select(EncodeMonomorphTypeName));
+        var paramMap = new Dictionary<string, TypeDescriptor>(StringComparer.Ordinal);
+        for (int i = 0; i < typeParamCount; i++)
+            paramMap[origin.TypeParameters[i]] = args[i];
+
+        var spec = new PendingSpecialization
+        {
+            Origin = origin,
+            TypeArgs = args,
+            DeclaringClass = declaringClass,
+            MangledName = mangled,
+            ClassIsGeneric = classIsGeneric,
+            TypeParamMap = paramMap,
+        };
+        _specializationsByKey[key] = spec;
+        _pendingSpecializations.Add(spec);
+        return mangled;
+    }
+
+    /// <summary>The wire type name of the class hosting <paramref name="origin"/>.</summary>
+    private string DeclaringClassFor(FunctionDeclaration origin)
+    {
+        if (origin.IsExtension && origin.ExtensionTargetType != null)
+        {
+            var target = ResolveTypeName(origin.ExtensionTargetType);
+            var hosted = _program?.Contracts.FirstOrDefault(c =>
+                !c.IsExternal && (c.FullName == target || c.Name == target));
+            return hosted?.FullName ?? target;
+        }
+        if (origin.ContractName != null)
+        {
+            var contract = FindContract(origin.ContractName);
+            return contract?.FullName ?? ResolveTypeName(origin.ContractName);
+        }
+        return "Global";
+    }
+
+    /// <summary>
+    /// Encodes one concrete type name into a method-name-safe token. Every
+    /// non-alphanumeric character is hex-escaped and every token is wrapped in
+    /// underscores, so the result contains no dots/angle brackets and no bare
+    /// contract type-parameter word for the VM's textual substitution to
+    /// rewrite in the method name (which metadata does not substitute).
+    /// </summary>
+    private static string EncodeMonomorphTypeName(string wireTypeName)
+    {
+        var sb = new System.Text.StringBuilder(wireTypeName.Length + 4);
+        sb.Append('_');
+        foreach (char c in wireTypeName)
+        {
+            if (char.IsLetterOrDigit(c))
+            {
+                sb.Append(c);
+            }
+            else
+            {
+                sb.Append('_');
+                sb.Append(((int)c).ToString("x2"));
+                sb.Append('_');
+            }
+        }
+        sb.Append('_');
+        return sb.ToString();
+    }
+
+    private MethodReference ResolveFunctionReference(string fallbackDeclaringType, string name, int argCount, FunctionDeclaration? resolvedSymbol = null)
+    {
+        var func = resolvedSymbol ?? FindFunction(name);
         var paramTypes = new List<TypeRef>();
         if (func != null)
         {
@@ -4472,8 +4812,9 @@ public class IRCodeGenerator
         var declaringType = func?.ContractName != null
             ? ResolveTypeName(func.ContractName)
             : func != null ? "Global" : fallbackDeclaringType;
+        var methodName = resolvedSymbol != null ? ResolveSpecializedMethodName(resolvedSymbol) : name;
 
-        return new MethodReference(new TypeRef(declaringType), name, returnType, paramTypes);
+        return new MethodReference(new TypeRef(declaringType), methodName, returnType, paramTypes);
     }
 
     private FunctionDeclaration? FindFunction(string name)
@@ -4504,6 +4845,31 @@ public class IRCodeGenerator
     // ── Design-by-contract codegen ─────────────────────────────────
 
     /// <summary>
+    /// Quotes and escapes a string for a text-IR <c>ldstr</c> operand. The
+    /// <c>.oil</c> reader only treats spaces/colons as part of a string inside
+    /// double quotes, and unescapes <c>\" \\ \n \r \t</c>.
+    /// </summary>
+    private static string QuoteIrString(string value)
+    {
+        var sb = new System.Text.StringBuilder(value.Length + 2);
+        sb.Append('"');
+        foreach (var c in value)
+        {
+            switch (c)
+            {
+                case '"': sb.Append("\\\""); break;
+                case '\\': sb.Append("\\\\"); break;
+                case '\n': sb.Append("\\n"); break;
+                case '\r': sb.Append("\\r"); break;
+                case '\t': sb.Append("\\t"); break;
+                default: sb.Append(c); break;
+            }
+        }
+        sb.Append('"');
+        return sb.ToString();
+    }
+
+    /// <summary>
     /// Emits requires checks at function/constructor entry. Each condition is
     /// evaluated; if false, a fault string is thrown.
     /// </summary>
@@ -4516,7 +4882,7 @@ public class IRCodeGenerator
                 then => { /* condition true: continue */ },
                 els =>
                 {
-                    els.Ldstr($"requires: {GetSourceLine(req.Line)?.Trim() ?? "contract violation"}");
+                    els.Ldstr(QuoteIrString($"requires: {GetSourceLine(req.Line)?.Trim() ?? "contract violation"}"));
                     els.Throw();
                 });
         }
@@ -4554,7 +4920,7 @@ public class IRCodeGenerator
                 then => { /* condition true: continue */ },
                 els =>
                 {
-                    els.Ldstr($"ensures: {GetSourceLine(ens.Line)?.Trim() ?? "contract violation"}");
+                    els.Ldstr(QuoteIrString($"ensures: {GetSourceLine(ens.Line)?.Trim() ?? "contract violation"}"));
                     els.Throw();
                 });
         }
@@ -4585,7 +4951,7 @@ public class IRCodeGenerator
                     then => { /* condition true: continue */ },
                     els =>
                     {
-                        els.Ldstr($"invariant on '{contract.Name}' violated");
+                        els.Ldstr(QuoteIrString($"invariant on '{contract.Name}' violated"));
                         els.Throw();
                     });
             }

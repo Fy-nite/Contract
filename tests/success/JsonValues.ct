@@ -1,0 +1,24 @@
+import __builtin.std;
+import ObjektRT.std.Generics;
+
+// JsonValues bridges the native JSON handles (Dict_n / List_n) with the
+// typed Contract collections, so parsed values can use Contract methods and
+// be serialized back.
+Contract Program {
+    static fn Main() {
+        var obj = JsonValues.AsDict(Json.Parse("{\"name\":\"Ada\",\"age\":36}"));
+        IO.Println(obj.Get("name"));        // Ada
+        IO.Println(obj.Get("age"));         // 36
+        IO.Println(obj.ContainsKey("name")); // true
+        obj["city"] = "London";
+        IO.Println(obj.Count());           // 3
+        IO.Println(Json.Serialize(JsonValues.ToNativeDict(obj)));
+
+        var arr = JsonValues.AsList(Json.Parse("[10, 20, 30]"));
+        IO.Println(arr.Count());           // 3
+        IO.Println(arr.Get(1));            // 20
+        arr.Add(40);
+        IO.Println(arr.Last());            // 40
+        IO.Println(Json.Serialize(JsonValues.ToNativeList(arr)));
+    }
+}

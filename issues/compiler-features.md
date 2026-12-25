@@ -2,121 +2,50 @@
 
 These are features that the language itself (not just the stdlib) is missing.
 
----
-
-## [Compiler] Add `<<` (left shift) operator
-
-The language supports `>>` (right shift) but lacks `<<` (left shift). This is an asymmetry in the operator set.
-
-```
-var x: int = 1;
-var y: int = x << 3;   // y = 8
-```
+Already shipped (kept here as a record, do not re-file): `<<` and `|` shifts/bitwise,
+`is`, `as`, `??`, `try`/`catch`/`finally`, `for` over `List`/`Dict`/any enumerator,
+string `switch`, and `for (k, v in dict)` unpacking.
 
 ---
 
-## [Compiler] Add `&` (bitwise AND), `|` (bitwise OR), `^` (bitwise XOR) operators
+## [Compiler] Add `&` (bitwise AND) operator
 
-Bitwise operations are fundamental for low-level work. Currently requires calling `BitOps` module functions (once that module exists).
+The lexer/parser rejects `&` in expressions (`Expected ')' after arguments`).
 
 ```
-var flags: int = 0b1010 | 0b0101;   // flags = 0b1111
-var mask: int = flags & 0b0011;     // mask = 0b0011
+var mask: int = flags & 0b0011;
+```
+
+---
+
+## [Compiler] Add `^` (bitwise XOR) operator
+
+The lexer rejects `^` (`Unexpected character: ^`).
+
+```
+var flipped: int = flags ^ 0b0101;
 ```
 
 ---
 
 ## [Compiler] Add `~` (bitwise NOT) operator
 
-Unary bitwise complement.
+The lexer rejects `~` (`Unexpected character: ~`).
 
 ```
-var x: int = 0;
-var y: int = ~x;   // y = -1 (all bits set)
-```
-
----
-
-## [Compiler] Add `for (key : dict)` iteration over dictionaries
-
-Foreach currently only works with arrays. Adding dictionary iteration would be natural.
-
-```
-for (key : myDict) {
-    IO.Println(key + " = " + Dict.Get(myDict, key));
-}
+var y: int = ~x;   // -1 when x == 0
 ```
 
 ---
 
-## [Compiler] Add `for (item : list)` iteration over List objects
+## [Compiler] `>>` parses but emits nothing
 
-Foreach works with arrays but not with `List<T>` objects.
-
-```
-for (item : myList) {
-    IO.Println(item);
-}
-```
-
----
-
-## [Compiler] Add `switch` on strings
-
-Check if `switch` already supports string patterns. If not, add it:
+`x >> 1` compiles and then produces a garbage value (`obj(1)` for `6 >> 1`
+instead of `3`): the parser accepts it, but `IRCodeGenerator` has no `Shr`
+case and `AstToModelConverter` has no text-IR mapping for the opcode
+(`Shr` is in the known-unmapped set of `ObjektRT.Core`). Wire it through
+codegen → `.oil` → model, or reject it in the parser until then.
 
 ```
-switch (command) {
-    case "start": StartServer();
-    case "stop": StopServer();
-    else: IO.Println("Unknown command");
-}
-```
-
----
-
-## [Compiler] Add `as` type cast operator
-
-Safe type casting with null result instead of runtime error.
-
-```
-var obj: object = GetSomething();
-var num: int = obj as int;   // null if obj is not int
-```
-
----
-
-## [Compiler] Add `is` type check operator
-
-Check if a value is of a certain type.
-
-```
-var obj: object = GetSomething();
-if (obj is int) {
-    IO.Println("It is an int");
-}
-```
-
----
-
-## [Compiler] Add `null` coalescing operator `??`
-
-Provide a default value when something is null.
-
-```
-var name: string = GetName() ?? "Anonymous";
-```
-
----
-
-## [Compiler] Add `try` / `catch` exception handling
-
-Currently no way to catch errors. Any thrown exception crashes the program.
-
-```
-try {
-    var data = File.ReadAllText("config.json");
-} catch (e) {
-    IO.Println("Failed to read config: " + e);
-}
+var h: int = x >> 1;
 ```

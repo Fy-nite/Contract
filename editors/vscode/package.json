@@ -145,6 +145,11 @@
                 "type": "string",
                 "description": "Working directory for the debug session.",
                 "default": "${workspaceFolder}"
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "description": "Pause at program entry before executing the first instruction.",
+                "default": false
               }
             }
           }

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using System.Text;
+using Contract.Compiler;
 using Contract.Compiler.AST;
 using Contract.Compiler.Parsing;
 using Contract.Compiler.StandardLibrary;
@@ -29,6 +30,9 @@ public class SymbolInfo
     public string? FullName { get; init; }
     /// <summary>Base type name for contracts (single inheritance), or null.</summary>
     public string? BaseTypeName { get; init; }
+    /// <summary>True when the contract inherits from the built-in <c>Attribute</c>
+    /// base (directly, transitively, or via the compiled @Attribute marker).</summary>
+    public bool IsAttributeType { get; init; }
     public required SymbolCategory Category { get; init; }
     public required string Uri { get; init; }
     public int Line { get; init; }      // 1-based name-token position
@@ -46,6 +50,10 @@ public class SymbolInfo
     /// <summary>True for declarations synthesized from an imported compiled
     /// module (.orbt/.oil) — they have no source position to navigate to.</summary>
     public bool IsExternal { get; init; }
+    /// <summary>True when this declaration was inserted by a compile-time attribute hook.</summary>
+    public bool IsGenerated { get; init; }
+    /// <summary>Attribute name that generated this declaration (e.g. Derive).</summary>
+    public string? GeneratedBy { get; init; }
     public Range SelectionRange { get; init; } = new();
     public Range ContainerRange { get; init; } = new();
 }
@@ -71,6 +79,10 @@ public class SymbolIndex
     private readonly List<SymbolInfo> _structs = new();
     private readonly List<SymbolInfo> _enums = new();
     private readonly Dictionary<string, List<SymbolInfo>> _byUri = new();
+    private IReadOnlyList<bool>? _generatedLines;
+    private IReadOnlyList<int>? _generatedLineToOriginal;
+    private IReadOnlyList<int>? _generatedColumnToOriginal;
+    private IReadOnlyList<string?>? _generatedBy;
 
     /// <summary>Serializes Build (now driven by debounced background compiles)
     /// against concurrent reads from request handlers, so a completion/hover
@@ -79,6 +91,21 @@ public class SymbolIndex
 
     /// <summary>XML docs for the stdlib (Contract.Compiler.xml), or null when unavailable.</summary>
     public XmlDocProvider? XmlDocs { get; }
+
+    // Compiled package modules (.purr/packages/*.orbt): synthesized declarations
+    // are cached per file (mtime + length validated) so every compile can index
+    // installed package types/namespaces without re-parsing the module.
+    private sealed class PackageModuleDecls
+    {
+        public required List<ContractDeclaration> Contracts { get; init; }
+        public required List<StructDeclaration> Structs { get; init; }
+        public required List<EnumDeclaration> Enums { get; init; }
+        public required string Uri { get; init; }
+    }
+
+    private static readonly Dictionary<string, (long Ticks, long Length, PackageModuleDecls Decls)> s_packageModules =
+        new(StringComparer.OrdinalIgnoreCase);
+    private static readonly object s_packageModulesGate = new();
 
     public SymbolIndex(XmlDocProvider? xmlDocs = null)
     {
@@ -117,6 +144,11 @@ public class SymbolIndex
                 ? result.MainUri
                 : TextUtility.PathToUri(file.Path);
 
+            _generatedLines = file.GeneratedLines;
+            _generatedLineToOriginal = file.GeneratedLineToOriginal;
+            _generatedColumnToOriginal = file.GeneratedColumnToOriginal;
+            _generatedBy = file.GeneratedBy;
+
             var tops = new List<SymbolInfo>();
             foreach (var contract in file.Program.Contracts)
                 tops.Add(MakeContract(contract, uri, file.Tokens, file.Source));
@@ -128,6 +160,10 @@ public class SymbolIndex
                 tops.Add(MakeFunction(fn, uri, file.Tokens, null, file.Source));
             _byUri[uri] = tops;
         }
+        _generatedLines = null;
+        _generatedLineToOriginal = null;
+        _generatedColumnToOriginal = null;
+        _generatedBy = null;
 
         // Imported compiled modules expose their types through IsExternal
         // declarations synthesized onto the merged program. They have no source
@@ -144,6 +180,87 @@ public class SymbolIndex
         foreach (var e in result.Program.Enums)
             if (e.IsExternal)
                 MakeEnum(e, ExternalUri(externalUris, e.FullName), noTokens, null, "");
+
+        // Installed .coi packages (.purr/packages): index their module types too,
+        // so package namespaces/types/members appear in completion even when the
+        // current file has not imported them yet.
+        IndexPackageModules();
+    }
+
+    private void IndexPackageModules()
+    {
+        var modules = ImportResolver.GetCompiledModules();
+        if (modules.Count == 0) return;
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var c in _contracts) if (c.FullName != null) seen.Add(c.FullName);
+        foreach (var s in _structs) if (s.FullName != null) seen.Add(s.FullName);
+        foreach (var e in _enums) if (e.FullName != null) seen.Add(e.FullName);
+
+        var noTokens = new List<Token>();
+        foreach (var path in modules)
+        {
+            var decls = GetPackageModuleDecls(path);
+            if (decls == null) continue;
+            foreach (var c in decls.Contracts)
+            {
+                if (!seen.Add(c.FullName ?? c.Name)) continue;
+                MakeContract(c, decls.Uri, noTokens, "");
+            }
+            foreach (var s in decls.Structs)
+            {
+                if (!seen.Add(s.FullName ?? s.Name)) continue;
+                MakeStruct(s, decls.Uri, noTokens, null, "");
+            }
+            foreach (var e in decls.Enums)
+            {
+                if (!seen.Add(e.FullName ?? e.Name)) continue;
+                MakeEnum(e, decls.Uri, noTokens, null, "");
+            }
+        }
+    }
+
+    private static PackageModuleDecls? GetPackageModuleDecls(string path)
+    {
+        long ticks = 0, length = 0;
+        try
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists) return null;
+            ticks = info.LastWriteTimeUtc.Ticks;
+            length = info.Length;
+        }
+        catch { return null; }
+
+        lock (s_packageModulesGate)
+        {
+            if (s_packageModules.TryGetValue(path, out var hit) && hit.Ticks == ticks && hit.Length == length)
+                return hit.Decls;
+        }
+
+        try
+        {
+            var module = CompiledReferenceLoader.ParseModule(path);
+            var temp = new Program(1, 1);
+            CompiledReferenceLoader.Synthesize(module, temp);
+            var decls = new PackageModuleDecls
+            {
+                Contracts = temp.Contracts.ToList(),
+                Structs = temp.Structs.ToList(),
+                Enums = temp.Enums.ToList(),
+                Uri = TextUtility.PathToUri(path),
+            };
+            lock (s_packageModulesGate)
+            {
+                if (s_packageModules.Count > 256) s_packageModules.Clear();
+                s_packageModules[path] = (ticks, length, decls);
+            }
+            return decls;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     /// <summary>The URI of the compiled module file that declared <paramref name="fullName"/>, or "" when unknown.</summary>
@@ -154,21 +271,27 @@ public class SymbolIndex
 
     private SymbolInfo MakeContract(ContractDeclaration c, string uri, List<Token> tokens, string source)
     {
-        var nameTok = FindNameToken(tokens, c.Line, c.Column, c.Name);
+        var (nameTok, isGenerated, generatedBy) = FindDeclarationToken(tokens, c.Line, c.Column, c.Name);
+        string genericSuffix = c.TypeParameters.Count > 0
+            ? $"<{string.Join(", ", c.TypeParameters)}>"
+            : "";
         var sym = new SymbolInfo
         {
             Name = c.Name,
             FullName = c.FullName,
             BaseTypeName = c.BaseTypeName,
+            IsAttributeType = c.IsAttributeType,
             Category = SymbolCategory.Contract,
             Uri = uri,
             IsExternal = c.IsExternal,
+            IsGenerated = isGenerated,
+            GeneratedBy = generatedBy,
             Line = nameTok.Line,
             Column = nameTok.Column,
             Length = nameTok.Length,
-            Detail = string.IsNullOrEmpty(c.FullName) || c.FullName == c.Name
+            Detail = (string.IsNullOrEmpty(c.FullName) || c.FullName == c.Name
                 ? $"Contract {c.Name}"
-                : $"Contract {c.FullName}",
+                : $"Contract {c.FullName}") + genericSuffix,
             Doc = TextUtility.ExtractDocComment(source, c.Line),
             SelectionRange = TextUtility.TokenRange(nameTok),
             ContainerRange = ComputeContainerRange(tokens, nameTok),
@@ -200,7 +323,7 @@ public class SymbolIndex
 
     private SymbolInfo MakeEnum(EnumDeclaration e, string uri, List<Token> tokens, SymbolInfo? parent, string source)
     {
-        var nameTok = FindNameToken(tokens, e.Line, e.Column, e.Name);
+        var (nameTok, isGenerated, generatedBy) = FindDeclarationToken(tokens, e.Line, e.Column, e.Name);
         var sym = new SymbolInfo
         {
             Name = e.Name,
@@ -208,6 +331,8 @@ public class SymbolIndex
             Category = SymbolCategory.Enum,
             Uri = uri,
             IsExternal = e.IsExternal,
+            IsGenerated = isGenerated,
+            GeneratedBy = generatedBy,
             Line = nameTok.Line,
             Column = nameTok.Column,
             Length = nameTok.Length,
@@ -244,7 +369,7 @@ public class SymbolIndex
 
     private SymbolInfo MakeStruct(StructDeclaration s, string uri, List<Token> tokens, SymbolInfo? parent, string source)
     {
-        var nameTok = FindNameToken(tokens, s.Line, s.Column, s.Name);
+        var (nameTok, isGenerated, generatedBy) = FindDeclarationToken(tokens, s.Line, s.Column, s.Name);
         var detail = new StringBuilder($"struct {s.Name}");
         if (s.Fields.Count > 0)
         {
@@ -259,6 +384,8 @@ public class SymbolIndex
             Category = SymbolCategory.Struct,
             Uri = uri,
             IsExternal = s.IsExternal,
+            IsGenerated = isGenerated,
+            GeneratedBy = generatedBy,
             Line = nameTok.Line,
             Column = nameTok.Column,
             Length = nameTok.Length,
@@ -280,7 +407,7 @@ public class SymbolIndex
 
     private SymbolInfo MakeFunction(FunctionDeclaration f, string uri, List<Token> tokens, SymbolInfo? parent, string source)
     {
-        var nameTok = FindNameToken(tokens, f.Line, f.Column, f.Name);
+        var (nameTok, isGenerated, generatedBy) = FindDeclarationToken(tokens, f.Line, f.Column, f.Name);
         // Members of an external (compiled-module) contract are library code:
         // keep them out of _functions so they don't surface as top-level
         // functions in completion and bare-call resolution.
@@ -291,6 +418,8 @@ public class SymbolIndex
             Category = SymbolCategory.Function,
             Uri = uri,
             IsExternal = external,
+            IsGenerated = isGenerated,
+            GeneratedBy = generatedBy,
             Line = nameTok.Line,
             Column = nameTok.Column,
             Length = nameTok.Length,
@@ -330,13 +459,15 @@ public class SymbolIndex
 
     private SymbolInfo MakeConstructor(ConstructorDeclaration c, string uri, List<Token> tokens, SymbolInfo? parent, string source)
     {
-        var nameTok = FindNameToken(tokens, c.Line, c.Column, parent?.Name ?? "constructor");
+        var (nameTok, isGenerated, generatedBy) = FindDeclarationToken(tokens, c.Line, c.Column, parent?.Name ?? "constructor");
         var detail = $"constructor({string.Join(", ", c.Parameters.Select(p => $"{p.Name}: {FormatType(p.Type)}"))})";
         return new SymbolInfo
         {
             Name = parent?.Name ?? "constructor",
             Category = SymbolCategory.Constructor,
             Uri = uri,
+            IsGenerated = isGenerated,
+            GeneratedBy = generatedBy,
             Line = nameTok.Line,
             Column = nameTok.Column,
             Length = nameTok.Length,
@@ -350,12 +481,14 @@ public class SymbolIndex
 
     private SymbolInfo MakeField(StructField f, string uri, List<Token> tokens, SymbolInfo? parent, string source)
     {
-        var nameTok = FindNameToken(tokens, f.Line, f.Column, f.Name);
+        var (nameTok, isGenerated, generatedBy) = FindDeclarationToken(tokens, f.Line, f.Column, f.Name);
         return new SymbolInfo
         {
             Name = f.Name,
             Category = SymbolCategory.Field,
             Uri = uri,
+            IsGenerated = isGenerated,
+            GeneratedBy = generatedBy,
             Line = nameTok.Line,
             Column = nameTok.Column,
             Length = nameTok.Length,
@@ -450,6 +583,44 @@ public class SymbolIndex
         }
         if (best != null) return best;
         return new Token(TokenType.Identifier, name, anchorLine, anchorCol, name.Length);
+    }
+
+    /// <summary>
+    /// Resolves a declaration's name token, handling lines inserted by compile-time
+    /// hooks: generated declarations anchor to the original attribute application
+    /// (preferring a matching argument identifier on that line, e.g. ToString in
+    /// &lt;Derive(ToString)&gt;, otherwise the attribute name itself).
+    /// </summary>
+    private (Token Tok, bool Generated, string? GeneratedBy) FindDeclarationToken(
+        List<Token> tokens, int line, int column, string name)
+    {
+        bool generated = _generatedLines != null
+            && line >= 1 && line <= _generatedLines.Count
+            && _generatedLines[line - 1];
+        if (!generated)
+            return (FindNameToken(tokens, line, column, name), false, null);
+
+        int originalLine = _generatedLineToOriginal != null && line >= 1 && line <= _generatedLineToOriginal.Count
+            ? _generatedLineToOriginal[line - 1]
+            : line;
+        int originalCol = _generatedColumnToOriginal != null && line >= 1 && line <= _generatedColumnToOriginal.Count
+            ? _generatedColumnToOriginal[line - 1]
+            : column;
+        string? generatedBy = _generatedBy != null && line >= 1 && line <= _generatedBy.Count
+            ? _generatedBy[line - 1]
+            : null;
+
+        Token? onLine = null;
+        long bestDist = long.MaxValue;
+        foreach (var t in tokens)
+        {
+            if (t.Type != TokenType.Identifier || t.Text != name || t.Line != originalLine) continue;
+            long dist = Math.Abs(t.Column - originalCol);
+            if (dist < bestDist) { bestDist = dist; onLine = t; }
+        }
+        if (onLine != null)
+            return (onLine, true, generatedBy);
+        return (new Token(TokenType.Identifier, name, originalLine, originalCol, name.Length), true, generatedBy);
     }
 
     /// <summary>Ranges a container symbol from its name token to the matching closing brace.</summary>
@@ -657,15 +828,16 @@ public class SymbolIndex
             // Known base type → search that struct/contract first (including
             // inherited base members)
             var local = FindLocal(basePos, baseName);
-            if (local?.VarType is TypeDescriptor.Named named && !named.IsEmpty)
+            var localTypeName = LocalTypeName(local?.VarType);
+            if (localTypeName != null)
             {
-                var typeSym = FindType(named.Name);
+                var typeSym = FindType(localTypeName);
                 var hit = typeSym != null ? FindMemberIncludingBase(typeSym, memberName) : null;
                 if (hit != null) return new ResolvedTarget { Symbol = hit };
                 // Shadow host fallback for variable type
-                if (result.SymbolTable.IsShadowedModule(named.Name))
+                if (result.SymbolTable.IsShadowedModule(localTypeName))
                 {
-                    var wire = result.SymbolTable.GetShadowWireName(named.Name);
+                    var wire = result.SymbolTable.GetShadowWireName(localTypeName);
                     if (wire != null)
                     {
                         if (result.SymbolTable.TryGetMethod(wire, memberName, out var hostBound) && hostBound is ExternalMethod hext)
@@ -735,6 +907,8 @@ public class SymbolIndex
         var detail = s.Detail ?? s.Name;
         string head = $"**{kind}** `{s.Name}`";
         if (s.Doc != null) head += $"\n\n{s.Doc}";
+        if (s.IsGenerated && !string.IsNullOrEmpty(s.GeneratedBy))
+            head += $"\n\n*(generated by @{s.GeneratedBy})*";
         string text = $"{head}\n\n```contract\n{detail}\n```";
         if (s.IsExternal) text += "\n\n*(external module)*";
         return text;
@@ -835,6 +1009,14 @@ public class SymbolIndex
         else
         {
             before = TextUtility.TokenBefore(tokens, pos);
+        }
+
+        // Import statement: `import ` / `import ObjektRT.std.` completes known
+        // namespaces (installed .purr package modules and source namespaces).
+        if (TryGetImportPrefix(tokens, pos, out var importPrefix))
+        {
+            AddImportCompletions(result, importPrefix, items);
+            return DedupAndReturn(items);
         }
 
         if (before != null)
@@ -968,7 +1150,145 @@ public class SymbolIndex
             });
         }
 
+        // Installed package / imported namespaces: offer their root segments in
+        // expression/type context so Ctrl+Space surfaces package content even
+        // before a namespace is imported.
+        foreach (var ns in KnownNamespaceRoots())
+        {
+            if (modules.Contains(ns)) continue;
+            items.Add(new CompletionItem
+            {
+                Label = ns,
+                Kind = CompletionItemKind.Module,
+                Detail = "namespace",
+                SortText = "1" + ns,
+            });
+        }
+
         return DedupAndReturn(items);
+    }
+
+    /// <summary>Type name behind a local/parameter/field type descriptor, for
+    /// member lookup. Generic instances resolve through their unbound name.</summary>
+    private static string? LocalTypeName(TypeDescriptor? type)
+        => type switch
+        {
+            TypeDescriptor.Named n when !n.IsEmpty => n.Name,
+            TypeDescriptor.GenericInstance g when !string.IsNullOrEmpty(g.Name) => g.Name,
+            _ => null
+        };
+
+    /// <summary>All namespaces known from installed compiled packages plus the
+    /// namespaces declared by indexed types.</summary>
+    private HashSet<string> KnownNamespaces()
+    {
+        var namespaces = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var ns in ImportResolver.GetCompiledNamespaces().Keys)
+            if (!string.IsNullOrWhiteSpace(ns)) namespaces.Add(ns);
+        void AddFromFullName(string? fullName)
+        {
+            if (string.IsNullOrEmpty(fullName)) return;
+            int dot = fullName.LastIndexOf('.');
+            if (dot > 0) namespaces.Add(fullName[..dot]);
+        }
+        foreach (var c in _contracts) AddFromFullName(c.FullName);
+        foreach (var s in _structs) AddFromFullName(s.FullName);
+        foreach (var e in _enums) AddFromFullName(e.FullName);
+        return namespaces;
+    }
+
+    private List<string> KnownNamespaceRoots()
+    {
+        var roots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var ns in KnownNamespaces())
+        {
+            int dot = ns.IndexOf('.');
+            roots.Add(dot > 0 ? ns[..dot] : ns);
+        }
+        if (ImportResolver.GetCompiledNamespaces().Count > 0) roots.Add("__builtin");
+        var list = new List<string>(roots);
+        list.Sort(StringComparer.OrdinalIgnoreCase);
+        return list;
+    }
+
+    /// <summary>True when the cursor sits in an import statement; returns the
+    /// dotted prefix already typed before the segment being completed (without
+    /// a trailing dot).</summary>
+    private static bool TryGetImportPrefix(List<Token> tokens, Position pos, out string prefix)
+    {
+        prefix = "";
+        int line = pos.Line + 1;
+        int maxCol = pos.Character + 1;
+        var lineTokens = new List<Token>();
+        foreach (var t in tokens)
+        {
+            if (t.Line > line) break;
+            if (t.Line == line && t.Column <= maxCol) lineTokens.Add(t);
+        }
+        int importIdx = lineTokens.FindIndex(t => t.Type == TokenType.Import);
+        if (importIdx < 0) return false;
+
+        var parts = new List<string>();
+        bool lastWasDot = false;
+        for (int i = importIdx + 1; i < lineTokens.Count; i++)
+        {
+            var t = lineTokens[i];
+            if (t.Type == TokenType.Semicolon) return false;
+            if (t.Type == TokenType.StringLiteral) return false;
+            if (t.Type == TokenType.Identifier)
+            {
+                parts.Add(t.Text);
+                lastWasDot = false;
+            }
+            else if (t.Type == TokenType.Dot)
+            {
+                lastWasDot = true;
+            }
+        }
+        // The trailing identifier is the segment currently being typed; the
+        // completion list is the children of its parent path.
+        if (parts.Count > 0 && !lastWasDot) parts.RemoveAt(parts.Count - 1);
+        prefix = string.Join(".", parts);
+        return true;
+    }
+
+    private void AddImportCompletions(CompilationResult result, string prefix, List<CompletionItem> items)
+    {
+        var namespaces = KnownNamespaces();
+        if (ImportResolver.GetCompiledNamespaces().Count > 0 || namespaces.Count > 0)
+        {
+            namespaces.Add("__builtin");
+            namespaces.Add("__builtin.std");
+        }
+        var prefixSegs = string.IsNullOrEmpty(prefix)
+            ? Array.Empty<string>()
+            : prefix.Split('.', StringSplitOptions.RemoveEmptyEntries);
+        var next = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var ns in namespaces)
+        {
+            var segs = ns.Split('.', StringSplitOptions.RemoveEmptyEntries);
+            if (segs.Length <= prefixSegs.Length) continue;
+            bool match = true;
+            for (int i = 0; i < prefixSegs.Length; i++)
+            {
+                if (!string.Equals(segs[i], prefixSegs[i], StringComparison.OrdinalIgnoreCase))
+                {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) next.Add(segs[prefixSegs.Length]);
+        }
+        foreach (var seg in next.OrderBy(s => s, StringComparer.OrdinalIgnoreCase))
+        {
+            items.Add(new CompletionItem
+            {
+                Label = seg,
+                Kind = CompletionItemKind.Module,
+                Detail = "namespace",
+                SortText = "0" + seg,
+            });
+        }
     }
 
     private static CompletionList DedupAndReturn(List<CompletionItem> items)
@@ -1079,7 +1399,7 @@ public class SymbolIndex
     private void AddAttributeTypes(CompilationResult result, List<CompletionItem> items)
     {
         // Built-in attributes
-        var builtins = new[] { "ClrImport", "NativeBinding", "DllImport" };
+        var builtins = new[] { "ClrImport", "NativeBinding", "DllImport", "ShadowBinding", "AssemblyRef", "AttributeUsage", "CompileTime" };
         foreach (var name in builtins)
         {
             items.Add(new CompletionItem
@@ -1091,10 +1411,13 @@ public class SymbolIndex
             });
         }
 
-        // User-defined attribute types (contracts inheriting from Attribute)
+        // User-defined attribute types, including imported source and compiled
+        // modules (the analyzer marks IsAttributeType through @Attribute and
+        // inheritance chains; BaseTypeName is null on compiled attribute types).
         foreach (var c in _contracts)
         {
-            if (c.BaseTypeName != "Attribute") continue;
+            if (!c.IsAttributeType && !string.Equals(c.BaseTypeName, "Attribute", StringComparison.OrdinalIgnoreCase))
+                continue;
             items.Add(new CompletionItem
             {
                 Label = c.Name,
@@ -1234,6 +1557,7 @@ public class SymbolIndex
             .Concat(_contracts.Select(c => c.FullName))
             .Concat(_structs.Select(s => s.FullName))
             .Concat(_enums.Select(e => e.FullName))
+            .Concat(ImportResolver.GetCompiledNamespaces().Keys)
             .Where(n => n != null)
             .Select(n => n!)
             .ToList();
@@ -1298,11 +1622,14 @@ public class SymbolIndex
             return;
         }
 
-        // Local variable of a known type: d. → Dog's members + inherited.
+        // Local variable (or parameter) of a known type: d. → Dog's members +
+        // inherited; xs. on a generic instance (List<int>) → the generic
+        // contract's members.
         var local = FindLocal(basePos, baseName);
-        if (local?.VarType is TypeDescriptor.Named named && !named.IsEmpty)
+        var localTypeName = LocalTypeName(local?.VarType);
+        if (localTypeName != null)
         {
-            var typeSym = FindType(named.Name);
+            var typeSym = FindType(localTypeName);
             if (typeSym != null)
             {
                 foreach (var child in TypeMembersIncludingBase(typeSym)) items.Add(SymbolCompletion(child));

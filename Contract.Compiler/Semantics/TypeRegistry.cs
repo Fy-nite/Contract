@@ -23,12 +23,10 @@ namespace Contract.Compiler.Semantics
             "Type"
         };
 
-        // Generic type names → arity (the runtime sees the unbound name for
-        // stdlib generics; user generic contracts register their own arity).
+        // Generic type names → arity (user generic contracts register their
+        // own arity; Delegate<T> is built in).
         private readonly Dictionary<string, int> _genericTypes = new(StringComparer.OrdinalIgnoreCase)
         {
-            ["List"] = 1,
-            ["Dict"] = 2,
             // Delegate<T> — a typed delegate wrapper; T is the function type.
             ["Delegate"] = 1
         };
@@ -45,7 +43,7 @@ namespace Contract.Compiler.Semantics
             _genericTypes[name] = arity;
         }
 
-        /// <summary>True when <paramref name="name"/> is a known generic type (List, Dict, Delegate, or a user generic contract).</summary>
+        /// <summary>True when <paramref name="name"/> is a known generic type (Delegate or a user generic contract).</summary>
         public bool IsGenericType(string name) => _genericTypes.ContainsKey(name);
 
         /// <summary>The declared arity of a generic type, or 0 when it isn't one.</summary>

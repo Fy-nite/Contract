@@ -16,12 +16,12 @@ unless noted.
 | Job | Procedural / OOP style | Functional style |
 |-----|------------------------|------------------|
 | Bind a value | `var x = 5;` (mutable) | `let x = 5;` (immutable) |
-| Repeat work | `while`, `for (i = 0; i < n; i++)`, `for (x in xs)` | `for (x in xs)` over a collection, recursion, `List.Map` / `Filter` / `Reduce`, pipes |
+| Repeat work | `while`, `for (i = 0; i < n; i++)`, `for (x in xs)` | `for (x in xs)` over a collection, recursion, `List_n.Map` / `Filter` / `Reduce`, pipes |
 | Branch with a value | `if` / `else` statements, `switch` | `if (cond) { a } else { b }`, `match (x) { ... }` expressions |
 | Model data | `Contract` with fields, constructors, inheritance, bodyless interface contracts | `struct`, `enum`, `type` sum types, `match` destructuring |
 | Reuse behaviour | methods, instance state, polymorphism | functions, lambdas `fun x -> ...`, closures, `Delegate<T>`, higher-order functions |
-| Chain transformations | local variables and calls | `x \|> f \|> g`, `List.Map`, `List.Filter` |
-| Collections | `List<T>`, `Dict<K, V>`, arrays with index loops | the same types plus `Option<T>`, `Result<T, E>`, `Enumerable`, `List.Map/Filter/Reduce` |
+| Chain transformations | local variables and calls | `x \|> f \|> g`, `List_n.Map`, `List_n.Filter` |
+| Collections | `List<T>`, `Dict<K, V>`, arrays with index loops | the same types plus `Option<T>`, `Result<T, E>`, `Enumerable`, `List_n.Map/Filter/Reduce` |
 | Optional / failure | `null`, `?.`, `??`, `try` / `catch` | `Option<T>`, `Result<T, E>`, `match` |
 
 Neither column is "advanced" or "legacy". Both are first-class. The standard
@@ -76,12 +76,12 @@ static fn Main() {
 ## Mixing rules that keep a file readable
 
 1. **Do not translate line by line.** If a function is written functionally,
-   use expressions (`match`, `if` expressions, pipes, `List.Map`). If it is
+   use expressions (`match`, `if` expressions, pipes, `List_n.Map`). If it is
    procedural, use statements (`for`, `switch`, `var`). A `match` used as a
    statement with no value is fine, but if the whole function is procedural,
    `switch` reads more naturally; if the whole function is a pipeline, keep
    it a pipeline to the end.
-2. **Small lambdas.** A lambda passed to `List.Map` should be one expression.
+2. **Small lambdas.** A lambda passed to `List_n.Map` should be one expression.
    A lambda that needs several statements is a named `fn` with a call site;
    name it and call it.
 3. **`let` by default, `var` when you actually reassign.** In mixed teams this
@@ -153,7 +153,7 @@ let read = fun -> IO.Println(snapshot);
 
 ### Performance
 
-- `xs |> List.Map(f) |> List.Filter(g)` allocates an intermediate list per
+- `xs |> List_n.Map(f) |> List_n.Filter(g)` allocates an intermediate list per
   stage. Fine for business logic and UI data; for per-frame work on large
   collections prefer a single procedural loop or, once generators land, a
   lazy sequence.
@@ -168,7 +168,7 @@ let read = fun -> IO.Println(snapshot);
 ## Naming and formatting
 
 - Contract / struct / enum / sum type names, and public members, use
-  `PascalCase`: `Contract OrderState`, `List.Map`, `IO.Println`,
+  `PascalCase`: `Contract OrderState`, `List_n.Map`, `IO.Println`,
   `String.ToUpper`.
 - Locals and parameters use `lowerCamelCase` or plain lowercase: `order`,
   `maxCount`, `s`.
@@ -183,6 +183,6 @@ let read = fun -> IO.Println(snapshot);
 | If you think in... | Start with |
 |--------------------|-----------|
 | C# | `Contract` as class/namespace, `var`/`let`, `for`, `switch`, `try/catch`. Add `match` + sum types when a value has a closed set of cases. |
-| F# / Haskell | `let`, `fun`, `|>`, `match`, `struct` / `type` sum types, `Option`/`Result`, `List.Map/Filter/Reduce`. Use `Contract` + `var` only at the shell. Note by-reference closure capture, and that there is no implicit currying: partially apply by writing a lambda or `x |> f(a)`. |
+| F# / Haskell | `let`, `fun`, `|>`, `match`, `struct` / `type` sum types, `Option`/`Result`, `List_n.Map/Filter/Reduce`. Use `Contract` + `var` only at the shell. Note by-reference closure capture, and that there is no implicit currying: partially apply by writing a lambda or `x |> f(a)`. |
 | Rust | `let` immutable / `var` mutable (instead of `mut`), `match` + sum types, `Result`. No borrow checker: objects are managed on the VM heap. |
 | Python | `var`/`let` are explicit, everything is statically typed, `for (x in xs)` iterates ranges and collections. Strings interpolate with `{name}` (single identifier). |

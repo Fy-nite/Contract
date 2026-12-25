@@ -1,0 +1,110 @@
+import __builtin.std;
+import ObjektRT.std.Generics;
+
+// Typed JsonValue facade over parsed JSON plus Contract collections:
+// List<T> higher-order helpers (Map/Filter/Reduce/Any/All/Find),
+// Stack<T>/Queue<T>/HashSet<T>, and the JsonValue wrapper.
+Contract Program {
+    static fn Main() {
+        // List<T>.Map<R> materializes a real List<R> (monomorphized).
+        var nums: List<int> = new List<int>();
+        nums.Add(1);
+        nums.Add(2);
+        nums.Add(3);
+        nums.Add(4);
+
+        var doubled: List<int> = nums.Map(fun (x: int) -> x * 2);
+        IO.Println(doubled.Count());             // 4
+        IO.Println(doubled.Get(3));              // 8
+
+        var words: List<string> = new List<string>();
+        words.Add("a");
+        words.Add("bb");
+        var lengths: List<int> = words.Map(fun (s: string) -> String.Length(s));
+        IO.Println(lengths.Get(0));              // 1
+        IO.Println(lengths.Get(1));              // 2
+
+        var singles: List<string> = words.Map(fun (s: string) -> s + "!");
+        IO.Println(singles.Get(1));              // bb!
+
+        var evens: List<int> = nums.Filter(fun (x: int) -> x % 2 == 0);
+        IO.Println(evens.Count());               // 2
+        IO.Println(evens.Get(1));                // 4
+
+        var sum: int = nums.Reduce(fun (acc: int, x: int) -> acc + x, 0);
+        IO.Println(sum);                         // 10
+
+        var joined: string = nums.Reduce(
+            fun (acc: string, x: int) -> acc + Convert.ToString(x), "");
+        IO.Println(joined);                      // 1234
+
+        IO.Println(nums.Any(fun (x: int) -> x > 3));   // true
+        IO.Println(nums.Any(fun (x: int) -> x > 10));  // false
+        IO.Println(nums.All(fun (x: int) -> x > 0));   // true
+        IO.Println(nums.All(fun (x: int) -> x < 4));   // false
+        IO.Println(nums.Find(fun (x: int) -> x % 2 == 1)); // 1
+
+        // Stack<T> (backed by List<T>, enumerates top-down).
+        var stack: Stack<int> = new Stack<int>();
+        stack.Push(1);
+        stack.Push(2);
+        stack.Push(3);
+        IO.Println(stack.Count());               // 3
+        IO.Println(stack.Peek());                // 3
+        IO.Println(stack.Pop());                 // 3
+        IO.Println(stack.Pop());                 // 2
+        var stackSum: int = 0;
+        for (x in stack) { stackSum += x; }
+        IO.Println(stackSum);                    // 1
+        IO.Println(stack.Contains(1));           // true
+
+        // Queue<T> (FIFO).
+        var queue: Queue<string> = new Queue<string>();
+        queue.Enqueue("a");
+        queue.Enqueue("b");
+        queue.Enqueue("c");
+        IO.Println(queue.Peek());                // a
+        IO.Println(queue.Dequeue());             // a
+        IO.Println(queue.Count());               // 2
+        var queueOut: string = "";
+        for (q in queue) { queueOut = queueOut + q; }
+        IO.Println(queueOut);                    // bc
+
+        // HashSet<T> (unique elements).
+        var set: HashSet<int> = new HashSet<int>();
+        IO.Println(set.Add(1));                  // true
+        IO.Println(set.Add(1));                  // false
+        IO.Println(set.Add(2));                  // true
+        IO.Println(set.Count());                 // 2
+        IO.Println(set.Contains(2));             // true
+        IO.Println(set.Remove(1));               // true
+        IO.Println(set.Count());                 // 1
+        var setSum: int = 0;
+        for (v in set) { setSum += v; }
+        IO.Println(setSum);                      // 2
+
+        // JsonValue facade.
+        var doc = JsonValue.Parse("{\"name\":\"Ada\",\"age\":36,\"ok\":true,\"scores\":[3,5],\"none\":null}");
+        IO.Println(doc.Kind());                  // object
+        IO.Println(doc.Count());                 // 5
+        IO.Println(doc.Get("name").AsString());  // Ada
+        IO.Println(doc.Get("age").AsInt());      // 36
+        IO.Println(doc.Get("ok").AsBool());      // true
+        IO.Println(doc.Get("scores").IsArray()); // true
+        IO.Println(doc.Get("scores").At(1).AsInt()); // 5
+        IO.Println(doc.Get("none").IsNull());    // true
+        IO.Println(doc.HasKey("name"));          // true
+        IO.Println(doc.HasKey("missing"));       // false
+        IO.Println(doc.Get("missing").IsNull()); // true
+
+        doc.Set("city", JsonValue.From("London"));
+        IO.Println(doc.Get("city").AsString());  // London
+        IO.Println(doc.Serialize());
+
+        var members: Dict<string, JsonValue> = doc.Get("scores").AsDict();
+        IO.Println(members.Count());             // 0
+        var items: List<JsonValue> = doc.Get("scores").AsList();
+        IO.Println(items.Count());               // 2
+        IO.Println(items.Get(0).AsInt());        // 3
+    }
+}

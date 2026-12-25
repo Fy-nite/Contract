@@ -1,8 +1,9 @@
 import __builtin.std;
+import ObjektRT.std.Generics;
 
 // StdlibShowcase.ct
 // Demonstrates Contract's standard library modules:
-// String, Math, Convert, Random, List, Dict, Array, and more.
+// String, Math, Convert, Random, Contract List/Dict, Array, and more.
 
 Contract Program {
     static fn Main() {
@@ -113,55 +114,55 @@ Contract Program {
         IO.Println(Convert.ToString(die));
 
         IO.Println("");
-        IO.Println("=== List Module (Generic) ===");
+        IO.Println("=== List (Contract Generic) ===");
 
-        var list: List<int> = List.Create();
-        List.Add(list, 10);
-        List.Add(list, 20);
-        List.Add(list, 30);
-        List.Add(list, 40);
+        var list: List<int> = new List<int>();
+        list.Add(10);
+        list.Add(20);
+        list.Add(30);
+        list.Add(40);
 
         IO.Print("List count: ");
-        IO.Println(Convert.ToString(List.Count(list)));
+        IO.Println(Convert.ToString(list.Count()));
         IO.Print("Get(0): ");
-        IO.Println(Convert.ToString(List.Get(list, 0)));
+        IO.Println(Convert.ToString(list.Get(0)));
         IO.Print("Get(2): ");
-        IO.Println(Convert.ToString(List.Get(list, 2)));
+        IO.Println(Convert.ToString(list.Get(2)));
 
-        List.Set(list, 1, 99);
+        list.Set(1, 99);
         IO.Print("After Set(1, 99), Get(1): ");
-        IO.Println(Convert.ToString(List.Get(list, 1)));
+        IO.Println(Convert.ToString(list.Get(1)));
 
-        List.RemoveAt(list, 0);
+        list.RemoveAt(0);
         IO.Print("After RemoveAt(0), count: ");
-        IO.Println(Convert.ToString(List.Count(list)));
+        IO.Println(Convert.ToString(list.Count()));
         IO.Print("New first: ");
-        IO.Println(Convert.ToString(List.Get(list, 0)));
+        IO.Println(Convert.ToString(list.Get(0)));
 
         IO.Println("");
-        IO.Println("=== Dict Module (Generic) ===");
+        IO.Println("=== Dict (Contract Generic) ===");
 
-        var scores: Dict<string, int> = Dict.Create();
-        Dict.Set(scores, "Alice", 95);
-        Dict.Set(scores, "Bob", 87);
-        Dict.Set(scores, "Carol", 92);
+        var scores: Dict<string, int> = new Dict<string, int>();
+        scores.Set("Alice", 95);
+        scores.Set("Bob", 87);
+        scores.Set("Carol", 92);
 
         IO.Print("Dict count: ");
-        IO.Println(Convert.ToString(Dict.Count(scores)));
+        IO.Println(Convert.ToString(scores.Count()));
         IO.Print("Alice: ");
-        IO.Println(Convert.ToString(Dict.Get(scores, "Alice")));
+        IO.Println(Convert.ToString(scores.Get("Alice")));
         IO.Print("Bob: ");
-        IO.Println(Convert.ToString(Dict.Get(scores, "Bob")));
+        IO.Println(Convert.ToString(scores.Get("Bob")));
         IO.Print("Has 'Dave': ");
-        IO.Println(Dict.ContainsKey(scores, "Dave"));
+        IO.Println(scores.ContainsKey("Dave"));
         IO.Print("Has 'Alice': ");
-        IO.Println(Dict.ContainsKey(scores, "Alice"));
+        IO.Println(scores.ContainsKey("Alice"));
 
-        Dict.Remove(scores, "Bob");
+        scores.Remove("Bob");
         IO.Print("After remove Bob, count: ");
-        IO.Println(Convert.ToString(Dict.Count(scores)));
+        IO.Println(Convert.ToString(scores.Count()));
         IO.Print("Has 'Bob': ");
-        IO.Println(Dict.ContainsKey(scores, "Bob"));
+        IO.Println(scores.ContainsKey("Bob"));
 
         IO.Println("");
         IO.Println("=== Array Module ===");

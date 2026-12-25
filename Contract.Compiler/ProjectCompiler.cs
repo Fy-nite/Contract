@@ -84,6 +84,16 @@ public class ProjectCompileResult
     public Dictionary<string, string> OriginalSources { get; init; } = new();
     /// <summary>True when at least one compile-time attribute hook ran.</summary>
     public bool HadCompileTimeHooks { get; init; }
+    /// <summary>Expanded line -> original line per source file (when expanded).</summary>
+    public Dictionary<string, IReadOnlyList<int>> SourceLineMaps { get; init; } = new();
+    /// <summary>True for expanded lines inserted by compile-time hooks.</summary>
+    public Dictionary<string, IReadOnlyList<bool>> GeneratedSourceLines { get; init; } = new();
+    /// <summary>Generated expanded line -> original attribute-application line.</summary>
+    public Dictionary<string, IReadOnlyList<int>> GeneratedLineToOriginal { get; init; } = new();
+    /// <summary>Generated expanded line -> original attribute-name column.</summary>
+    public Dictionary<string, IReadOnlyList<int>> GeneratedColumnToOriginal { get; init; } = new();
+    /// <summary>Generated expanded line -> attribute name that produced it.</summary>
+    public Dictionary<string, IReadOnlyList<string?>> GeneratedBy { get; init; } = new();
     public bool Success => !Diagnostics.HasErrors;
     public string? ProjectRoot => Project?.RootPath;
 }
@@ -632,10 +642,20 @@ public static class ProjectCompiler
 
         var expandedSources = new Dictionary<string, string>(PathComparer);
         var originalSources = new Dictionary<string, string>(PathComparer);
+        var sourceLineMaps = new Dictionary<string, IReadOnlyList<int>>(PathComparer);
+        var generatedSourceLines = new Dictionary<string, IReadOnlyList<bool>>(PathComparer);
+        var generatedLineToOriginal = new Dictionary<string, IReadOnlyList<int>>(PathComparer);
+        var generatedColumnToOriginal = new Dictionary<string, IReadOnlyList<int>>(PathComparer);
+        var generatedBy = new Dictionary<string, IReadOnlyList<string?>>(PathComparer);
         if (overlay != null)
         {
             foreach (var (path, src) in overlay.ExpandedSources) expandedSources[path] = src;
             foreach (var (path, src) in overlay.OriginalSources) originalSources[path] = src;
+            foreach (var (path, map) in overlay.LineMaps) sourceLineMaps[path] = map;
+            foreach (var (path, map) in overlay.GeneratedLineMaps) generatedSourceLines[path] = map;
+            foreach (var (path, map) in overlay.GeneratedLineToOriginalMaps) generatedLineToOriginal[path] = map;
+            foreach (var (path, map) in overlay.GeneratedColumnToOriginalMaps) generatedColumnToOriginal[path] = map;
+            foreach (var (path, map) in overlay.GeneratedByMaps) generatedBy[path] = map;
         }
         else
         {
@@ -661,6 +681,11 @@ public static class ProjectCompiler
             ExpandedSources = expandedSources,
             OriginalSources = originalSources,
             HadCompileTimeHooks = hadCompileTimeHooks,
+            SourceLineMaps = sourceLineMaps,
+            GeneratedSourceLines = generatedSourceLines,
+            GeneratedLineToOriginal = generatedLineToOriginal,
+            GeneratedColumnToOriginal = generatedColumnToOriginal,
+            GeneratedBy = generatedBy,
         };
     }
 

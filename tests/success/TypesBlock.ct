@@ -2,6 +2,8 @@ struct MyType {
     value: int;
 }
 
+// SKIP-RUN: no entry point (lowercase `main`)
+
 Contract Program {
     fn main() {
         var x: MyType = new MyType();

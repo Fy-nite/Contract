@@ -1,32 +1,50 @@
 import __builtin.std;
+import ObjektRT.std.Generics;
 
 Contract Program {
     static fn Main() {
-        // Type-erased generics: List<int> maps to the object-backed List.
-        var nums: List<int> = List.Create();
-        List.Add(nums, 10);
-        List.Add(nums, 20);
-        List.Add(nums, 30);
-        IO.Println(List.Count(nums));   // 3
-        IO.Println(List.Get(nums, 1));  // 20
+        // Contract-based generics: List<T> is ObjektRT.std.Generics.List<T>
+        // (backed by the native List_n helper).
+        var nums: List<int> = new List<int>();
+        nums.Add(10);
+        nums.Add(20);
+        nums.Add(30);
+        IO.Println(nums.Count());   // 3
+        IO.Println(nums.Get(1));    // 20
+        IO.Println(nums.Contains(30)); // true
+        IO.Println(nums.IndexOf(20));  // 1
+
+        // Indexer read/write and removal.
+        nums[1] = 99;
+        IO.Println(nums[1]);       // 99
+        nums.RemoveAt(0);
+        IO.Println(nums.Count());  // 2
+        IO.Println(nums.First());  // 99
+        IO.Println(nums.Last());   // 30
+
+        // Enumerator pattern over the Contract list.
+        var total: int = 0;
+        for (n in nums) {
+            total += n;
+        }
+        IO.Println(total);         // 129
 
         // Dict<string, int>
-        var scores: Dict<string, int> = Dict.Create();
-        Dict.Set(scores, "ada", 95);
-        Dict.Set(scores, "grace", 100);
-        IO.Println(Dict.Count(scores));        // 2
-        IO.Println(Dict.Get(scores, "ada"));   // 95
-        IO.Println(Dict.ContainsKey(scores, "grace"));  // true
+        var scores: Dict<string, int> = new Dict<string, int>();
+        scores.Set("ada", 95);
+        scores.Set("grace", 100);
+        IO.Println(scores.Count());        // 2
+        IO.Println(scores.Get("ada"));     // 95
+        IO.Println(scores.ContainsKey("grace"));  // true
 
         // Generic types are valid in signatures
-        var total: int = sum(nums);
-        IO.Println(total);  // 60
+        IO.Println(sum(nums));  // 129
     }
 
     static fn sum(xs: List<int>) -> int {
         var total: int = 0;
-        for (var i: int = 0; i < List.Count(xs); i = i + 1) {
-            total += List.Get(xs, i);
+        for (var i: int = 0; i < xs.Count(); i = i + 1) {
+            total += xs.Get(i);
         }
         return total;
     }

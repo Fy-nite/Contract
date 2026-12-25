@@ -1,6 +1,7 @@
 import __builtin.std;
+import ObjektRT.std.Generics;
 
-// PROPOSAL §5 — for ... in iteration.
+// PROPOSAL A5 - for ... in iteration.
 
 Contract Loops {
     static fn Main() {
@@ -14,21 +15,21 @@ Contract Loops {
         for (i in n..n * 2) { IO.Print(i); }        // 345
         IO.Println("");
 
-        let names: List<string> = List.Create();
-        List.Add(names, "ada");
-        List.Add(names, "grace");
+        let names: List<string> = new List<string>();
+        names.Add("ada");
+        names.Add("grace");
         for (name in names) { IO.Println(name); }
 
-        let scores: Dict<string, int> = Dict.Create();
-        Dict.Set(scores, "ada", 99);
-        Dict.Set(scores, "grace", 100);
+        let scores: Dict<string, int> = new Dict<string, int>();
+        scores.Set("ada", 99);
+        scores.Set("grace", 100);
         for (k, v in scores) { IO.Println(k + "=" + Convert.ToString(v)); }
 
         let arr: int[] = [7, 8, 9];
         for (x in arr) { IO.Print(x); }
         IO.Println("");
 
-        // Strings iterate their characters (1-char strings) — both spellings.
+        // Strings iterate their characters (1-char strings) - both spellings.
         let word: string = "hi!";
         for (c in word) { IO.Print(c); }            // hi!
         IO.Print("|");

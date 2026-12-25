@@ -321,6 +321,19 @@ namespace Contract.Compiler.AST
         /// materialized declaring name and wire signature.
         /// </summary>
         public List<TypeDescriptor> TypeArguments { get; } = new();
+        /// <summary>
+        /// Concrete arguments for this function's own type parameters
+        /// (<c>identity&lt;T&gt;</c> called with <c>T = int</c> gives <c>[int]</c>).
+        /// The analyzer records them on the substituted call symbol; codegen
+        /// monomorphizes the function body per distinct tuple.
+        /// </summary>
+        public List<TypeDescriptor> FunctionTypeArguments { get; } = new();
+        /// <summary>
+        /// The original generic declaration a substituted call symbol came
+        /// from. Null on ordinary declarations; set on analyzer-created copies
+        /// so codegen can locate the body to specialize.
+        /// </summary>
+        public FunctionDeclaration? GenericOrigin { get; set; }
         public TypeDescriptor? ReturnType { get; set; }
         public List<AttributeUsage> Attributes { get; } = new();
 
@@ -477,20 +490,18 @@ namespace Contract.Compiler.AST
 
     /// <summary>
     /// <c>for x in iterable { body }</c> (FEATURE_PROPOSALS §5). The analyzer
-    /// records <see cref="ResolvedElementType"/> (and <see cref="IsDictionary"/>
-    /// for the <c>(k, v)</c> pair form); codegen picks the index protocol
-    /// (array / List / Dict) from those.
+    /// records <see cref="ResolvedElementType"/> (and key/value types
+    /// for the pair form); codegen picks the iteration protocol
+    /// (array, string, or pattern) from those.
     /// </summary>
     /// <summary>How a <c>for x in iterable</c> loop obtains its elements, chosen
-    /// by the analyzer. Array/List/Dict/StringChars are the built-in fast
+    /// by the analyzer. Array/StringChars are the built-in fast
     /// paths; Pattern is the .NET-foreach-style enumerator protocol
     /// (<c>GetEnumerator()</c> → <c>MoveNext()</c>/<c>Current()</c>) that any
     /// contract can implement — including the prelude <c>Range</c> type.</summary>
     public enum IterationKind
     {
         Array,
-        List,
-        Dict,
         StringChars,
         Pattern
     }
@@ -504,8 +515,6 @@ namespace Contract.Compiler.AST
         public Statement Body { get; }
         /// <summary>Element type of the iterable, set by the analyzer.</summary>
         public TypeDescriptor? ResolvedElementType { get; set; }
-        /// <summary>True when iterating a Dict with a (key, value) pair binding.</summary>
-        public bool IsDictionary { get; set; }
         /// <summary>True when the iterable is statically known to be an array (ldlen/ldelem protocol).</summary>
         public bool IsArray { get; set; }
         // ── Enumerator-pattern resolution (set by the analyzer) ───────────
@@ -834,12 +843,49 @@ namespace Contract.Compiler.AST
         }
     }
 
+    public enum InitializerItemKind
+    {
+        /// <summary><c>name = value</c> (object initializer field assignment).</summary>
+        MemberAssignment,
+        /// <summary><c>[index...] = value</c> (indexer/dictionary entry).</summary>
+        IndexAssignment,
+        /// <summary><c>value</c> or <c>{ arg1, arg2 }</c> (calls <c>Add</c>/helper).</summary>
+        CollectionAdd,
+    }
+
+    /// <summary>One entry inside a <c>{ ... }</c> initializer after a construction.</summary>
+    public sealed class InitializerItem : Node
+    {
+        public InitializerItemKind Kind { get; }
+        /// <summary>Field name for <see cref="InitializerItemKind.MemberAssignment"/>.</summary>
+        public string? MemberName { get; }
+        /// <summary>Index expressions for <see cref="InitializerItemKind.IndexAssignment"/>.</summary>
+        public List<Expression> Indices { get; } = new();
+        /// <summary>Assignment value(s) or collection-add argument(s).</summary>
+        public List<Expression> Arguments { get; } = new();
+
+        public InitializerItem(InitializerItemKind kind, string? memberName, int line, int column)
+            : base(line, column)
+        {
+            Kind = kind;
+            MemberName = memberName;
+        }
+    }
+
     public class CallExpression : Expression
     {
         public Expression Callee { get; }
         public List<Expression> Arguments { get; } = new();
         /// <summary>Explicit type arguments for <c>first&lt;int&gt;(xs)</c> — empty when inferred.</summary>
         public List<TypeDescriptor> TypeArguments { get; } = new();
+        /// <summary>Set by the analyzer for implicit construction syntax
+        /// <c>TypeName(args)</c> (equivalent to <c>new TypeName(args)</c>).</summary>
+        public NewExpression? ImplicitNew { get; set; }
+        /// <summary>Trailing <c>{ ... }</c> initializer when parsed on a
+        /// construction shorthand (<c>Type(args) { ... }</c>). The analyzer moves
+        /// it onto <see cref="ImplicitNew"/>; a non-construction call with one
+        /// is rejected.</summary>
+        public List<InitializerItem>? Initializer { get; set; }
 
         public CallExpression(Expression callee, int line, int column) : base(line, column)
         {
@@ -946,11 +992,13 @@ namespace Contract.Compiler.AST
         /// namespace/import resolution runs.
         /// </summary>
         public string TypeName { get; set; }
-        /// <summary>Explicit type arguments for <c>new Box&lt;int&gt;(5)</c> — empty when the type isn't generic.</summary>
+        /// <summary>Explicit type arguments for <c>new Box&lt;int&gt;(5)</c> - empty when the type isn't generic.</summary>
         public List<TypeDescriptor> TypeArguments { get; } = new();
         public Expression? Size { get; set; }
-        /// <summary>Constructor arguments — non-null for `new Type(args)`.</summary>
+        /// <summary>Constructor arguments - non-null for `new Type(args)`.</summary>
         public List<Expression> Arguments { get; } = new();
+        /// <summary>Optional <c>{ ... }</c> object/collection initializer.</summary>
+        public List<InitializerItem> Initializer { get; } = new();
 
         public NewExpression(string typeName, int line, int column, Expression? size = null) : base(line, column)
         {

@@ -116,7 +116,9 @@ public static class TextUtility
         if (oneBasedLine <= 1) return null;
         var lines = source.Split('\n');
         var docs = new List<string>();
-        for (int i = oneBasedLine - 2; i >= 0; i--)
+        // Generated declarations can carry line numbers past the original source
+        // (compile-time hooks expand the file); clamp so doc lookup stays safe.
+        for (int i = Math.Min(oneBasedLine - 2, lines.Length - 1); i >= 0; i--)
         {
             string trimmed = lines[i].Trim();
             if (!trimmed.StartsWith("///")) break;
